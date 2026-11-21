@@ -55,7 +55,7 @@
         <tr>
           <td><b>{{ row.order.pd_number }}</b><br><small>สั่ง {{ row.planned }}</small></td>
           <td>{{ row.order.product.name }}{% if row.order.barcode_obj_id %}<br><small>{{ row.order.barcode_obj.code }}</small>{% endif %}</td>
-          <td><table class="days">{% for d in row.days %}<tr><td>{{ d.date }}</td><td class="num">{{ d.qty }} ชิ้น</td><td class="num">{{ d.hours }} ชม.</td></tr>{% endfor %}</table></td>
+          <td><table class="days">{% for d in row.days %}<tr><td>{{ d.date }}</td><td class="num">{% if d.produced %}ผลิตได้ {% endif %}{{ d.qty }} ชิ้น</td><td class="num">{{ d.hours }} ชม.</td></tr>{% endfor %}</table></td>
           <td class="num"><b>{{ row.qty }}</b><br><small>{{ row.hours }} ชม.</small></td>
           <td style="text-align:center"><span class="check"></span></td>
         </tr>

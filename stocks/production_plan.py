@@ -2,24 +2,43 @@
 - เวลาที่ใช้ = จำนวน x (เวลา / ผลผลิต) จาก O4, เครื่องละไม่เกินเวลาเต็มของวันนั้น (ค่าเริ่มต้น 24 ชม.)
 - ลากแล้วเวลาไม่พอ -> ตัดจำนวนลงเท่าที่พอดีเวลา ที่เหลือค้างรอลงวัน/เครื่องอื่น
 - ยอดรอวางแผน = จำนวนวางแผนของใบ - รวมที่ลงไว้ทุกวัน (แก้จำนวนวันในอดีต -> ยอดรอวางแผนเปลี่ยนตาม)
-- วันที่ผ่านมาแล้วแก้ได้เมื่อปลดล็อก (allow_past)"""
+- วันที่ผ่านมาแล้วแก้ได้เมื่อปลดล็อก (allow_past)
+- ติ๊ก "เริ่มผลิต" บนการ์ดในเครื่อง -> ใบสั่งผลิตไม่ใช่ร่าง, กรอก "ผลิตได้" = แถวรับของผลิตเสร็จในใบ PD (1 การ์ด 1 แถว
+  แก้ที่ไหนอีกฝั่งเห็นตาม) เอาติ๊กออก = ลบแถวรับนั้น (คืนสต็อก) ผลิตได้กลับเป็น 0
+- การ์ดที่ไม่ได้ติ๊กของใบที่เริ่มผลิตแล้ว (ติ๊กการ์ดอื่น/มียอดผลิตได้) แสดง ระหว่างผลิต แทน ร่าง"""
 import datetime
 import json
 from decimal import Decimal, ROUND_FLOOR, InvalidOperation
 
 from django.contrib.admin.views.decorators import staff_member_required
 from django.db import transaction
-from django.db.models import Count, Sum
+from django.db.models import Case, Count, F, IntegerField, Sum, When
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
-from .models import (Machine, MachineDayCapacity, MachineProductCapacity, ProductionOrder, ProductionPlanSlot,
-                     PLAN_ACTIVE_STATUSES, PLAN_DEFAULT_HOURS, plan_unit_hours)
+from .models import (Machine, MachineDayCapacity, MachineProductCapacity, ProductionLog, ProductionOrder,
+                     ProductionPlanSlot, PLAN_ACTIVE_STATUSES, PLAN_DEFAULT_HOURS, plan_unit_hours)
 
 STRIP_PAST_DAYS = 120     # แถบวันที่: ย้อนหลัง / ล่วงหน้า (เลื่อนซ้ายขวาดูได้)
 STRIP_FUTURE_DAYS = 240
+PRODUCED_MAX = 100_000_000   # กันพิมพ์เลขเกิน (PositiveIntegerField) -> ไม่ 500
+
+# ยอดที่การ์ดนี้ "กิน" จากใบสั่งผลิต: ติ๊กเริ่มผลิตและกรอกผลิตได้แล้ว = ผลิตได้จริง (ขาด -> กลับไปรอลงเครื่อง,
+# เกิน -> หักรอลงเครื่อง) ; ยังไม่กรอก = จำนวนที่วางแผนบนการ์ด
+_COUNTED_QTY = Case(
+    When(started=True, production_log__quantity_finished__gt=0, then=F('production_log__quantity_finished')),
+    default=F('quantity'), output_field=IntegerField())
+
+
+def _status_label(order, started=False):
+    """ป้ายสถานะบนการ์ด: การ์ดที่ติ๊ก = เริ่มผลิต, ใบที่เริ่มผลิตแล้วแต่การ์ดนี้ยังไม่ติ๊ก = ระหว่างผลิต"""
+    if started:
+        return 'เริ่มผลิต'
+    if order.status == 'Started':
+        return 'ระหว่างผลิต'
+    return order.get_status_display()
 
 
 class PlanError(Exception):
@@ -44,15 +63,30 @@ def _day_capacity(machine, day):
     return row.hours if row else machine.default_day_hours
 
 
+def _produced_of(slot):
+    """ผลิตได้ของการ์ด (0 = ยังไม่กรอก/ไม่ได้ติ๊ก) — ใช้ร่วมกับ select_related('production_log')"""
+    if not slot.started:
+        return 0
+    log = getattr(slot, 'production_log', None)   # ไม่มีแถว -> RelatedObjectDoesNotExist (AttributeError) -> None
+    return log.quantity_finished if log else 0
+
+
+def _counted(slot, produced=None):
+    """จำนวนที่การ์ด "กิน" จากใบสั่งผลิตและเวลาเครื่อง (คู่กับ _COUNTED_QTY): กรอกผลิตได้แล้ว = ผลิตได้ ไม่งั้น = จำนวนบนการ์ด"""
+    produced = _produced_of(slot) if produced is None else (produced if slot.started else 0)
+    return produced if produced > 0 else slot.quantity
+
+
 def _used_hours(machine_id, day, exclude_slot_id=None):
     used = Decimal('0')
-    slots = ProductionPlanSlot.objects.filter(machine_id=machine_id, plan_date=day).select_related('order', 'order__barcode_obj')
+    slots = (ProductionPlanSlot.objects.filter(machine_id=machine_id, plan_date=day)
+             .select_related('order', 'order__barcode_obj', 'production_log'))
     if exclude_slot_id:
         slots = slots.exclude(pk=exclude_slot_id)
     for slot in slots:
         unit = plan_unit_hours(slot.order, machine_id)
         if unit is not None:
-            used += slot.quantity * unit
+            used += _counted(slot) * unit
     return used
 
 
@@ -60,7 +94,7 @@ def _unplanned(order, exclude_slot_id=None):
     qs = order.plan_slots.all()
     if exclude_slot_id:
         qs = qs.exclude(pk=exclude_slot_id)
-    return order.quantity_planned - (qs.aggregate(s=Sum('quantity'))['s'] or 0)
+    return order.quantity_planned - (qs.aggregate(s=Sum(_COUNTED_QTY))['s'] or 0)
 
 
 def _fit_qty(free_hours, unit):
@@ -91,7 +125,7 @@ def _board(day):
     for slot in day_slots:
         orders.setdefault(slot.order_id, slot.order)
     planned_sum = dict(ProductionPlanSlot.objects.filter(order_id__in=list(orders))
-                       .values('order_id').annotate(s=Sum('quantity')).values_list('order_id', 's'))
+                       .values('order_id').annotate(s=Sum(_COUNTED_QTY)).values_list('order_id', 's'))
 
     capacities = list(MachineProductCapacity.objects.filter(product_id__in={o.product_id for o in orders.values()}))
     by_product = {}
@@ -112,7 +146,7 @@ def _board(day):
             'barcode': order.barcode_obj.code if order.barcode_obj_id else '',
             'planned': order.quantity_planned,
             'unplanned': max(order.quantity_planned - (planned_sum.get(order.pk) or 0), 0),
-            'status': order.get_status_display(),
+            'status': _status_label(order),
             'order_date': order.order_date.strftime('%d/%m/%Y') if order.order_date else '',
             'url': f"/admin/stocks/productionorder/{order.pk}/change/",
         }
@@ -125,14 +159,20 @@ def _board(day):
                 units[str(m.pk)] = float(unit)
         return units
 
+    produced = dict(ProductionLog.objects.filter(plan_slot__in=[s.pk for s in day_slots])
+                    .values_list('plan_slot_id', 'quantity_finished'))
+
     machine_rows = []
     for m in machines:
         slots, used = [], Decimal('0')
         for slot in (s for s in day_slots if s.machine_id == m.pk):
             unit = unit_for(slot.order, m.pk)
-            hours = slot.quantity * unit if unit is not None else None
+            hours = _counted(slot, produced.get(slot.pk, 0)) * unit if unit is not None else None
             used += hours or 0
             slots.append({**base(slot.order), 'id': slot.pk, 'qty': slot.quantity,
+                          'status': _status_label(slot.order, slot.started),
+                          'started': slot.started, 'produced': produced.get(slot.pk, 0),
+                          'active': slot.order.status in PLAN_ACTIVE_STATUSES,
                           'hours': float(round(hours, 2)) if hours is not None else None,
                           'unit': float(unit) if unit is not None else None, 'units': units_of(slot.order)})
         machine_rows.append({
@@ -195,12 +235,16 @@ def _place(body, day):
     unplanned = _unplanned(order)
     if unplanned <= 0:
         raise PlanError(f"{order.pd_number} ลงแผนครบจำนวนแล้ว")
+    slot = (ProductionPlanSlot.objects.select_related('production_log')
+            .filter(order=order, machine=machine, plan_date=day).first())
+    if slot and _produced_of(slot):
+        raise PlanError(f"{order.pd_number} ที่เครื่อง {machine.name} วันนี้กรอกผลิตได้แล้ว ลงเพิ่มที่การ์ดเดิมไม่ได้ "
+                        "— แก้ผลิตได้ที่การ์ด หรือลงวัน/เครื่องอื่น")
     capacity = _day_capacity(machine, day)
     free = capacity - _used_hours(machine.pk, day)
     qty = min(unplanned, _fit_qty(free, unit))
     if qty < 1:
         raise PlanError(f"เครื่อง {machine.name} วันนี้เวลาเต็มแล้ว ({_num(capacity)} ชม.)")
-    slot = ProductionPlanSlot.objects.filter(order=order, machine=machine, plan_date=day).first()
     if slot:
         slot.quantity += qty
         slot.save(update_fields=['quantity'])
@@ -215,6 +259,8 @@ def _place(body, day):
 def _move(body, slot):
     target = body.get('machine_id')
     position = int(body.get('position') or 0)
+    if slot.started and (target in (None, '') or int(target) != slot.machine_id):
+        raise PlanError(f"{slot.order.pd_number} เริ่มผลิตที่เครื่องนี้แล้ว เอาติ๊กเริ่มผลิตออกก่อนจึงจะย้าย/เอาออกได้")
     if target in (None, ''):
         slot.delete()
         return f"เอา {slot.order.pd_number} ออกจากเครื่องแล้ว"
@@ -256,16 +302,18 @@ def _set_qty(body, slot):
     if qty < 0:
         raise PlanError('จำนวนต้องไม่ติดลบ')
     if qty == 0:
+        if slot.started:
+            raise PlanError(f"{slot.order.pd_number} เริ่มผลิตแล้ว เอาติ๊กเริ่มผลิตออกก่อนจึงจะเอาออกจากเครื่องได้")
         slot.delete()
         return f"เอา {slot.order.pd_number} ออกจากเครื่องแล้ว"
     asked = qty
     notes = []
-    max_qty = slot.quantity + max(_unplanned(slot.order), 0)
+    max_qty = max(_unplanned(slot.order, exclude_slot_id=slot.pk), 0)   # จำนวนวางแผน - การ์ดอื่น
     if qty > max_qty:
         qty = max_qty
         notes.append(f"ใบสั่งผลิตเหลือให้ลงได้ {max_qty:,}")
     unit = plan_unit_hours(slot.order, slot.machine_id)
-    if unit is not None:
+    if unit is not None and not _produced_of(slot):   # กรอกผลิตได้แล้ว เวลาคิดจากผลิตได้ แก้จำนวนไม่กินเวลาเพิ่ม
         capacity = _day_capacity(slot.machine, slot.plan_date)
         used = _used_hours(slot.machine_id, slot.plan_date, exclude_slot_id=slot.pk)
         fit = _fit_qty(capacity - used, unit)
@@ -280,6 +328,64 @@ def _set_qty(body, slot):
     if qty < asked:
         return f"ใส่ {asked:,} ลงได้ {qty:,} ({', '.join(notes)}) — {slot.order.pd_number} รอลงเครื่องอีก {left:,}"
     return f"แก้จำนวนแล้ว — {slot.order.pd_number} รอลงเครื่องอีก {left:,}"
+
+
+def _check_active(slot):
+    if slot.order.status not in PLAN_ACTIVE_STATUSES:
+        raise PlanError(f"{slot.order.pd_number} {slot.order.get_status_display()}แล้ว แก้การผลิตไม่ได้")
+
+
+def _refresh_order_status(order_id):
+    ProductionOrder.objects.get(pk=order_id).save()   # save() คิดสถานะใหม่ (ร่าง/เริ่มผลิต/เสร็จ)
+
+
+def _set_started(body, slot):
+    _check_active(slot)
+    started = body.get('started') is True
+    if started == slot.started:
+        return 'ไม่มีอะไรเปลี่ยน'
+    slot.started = started
+    slot.save(update_fields=['started'])
+    message = f"{slot.order.pd_number} เริ่มผลิตแล้ว — กรอกผลิตได้ที่การ์ด"
+    if not started:
+        log = ProductionLog.objects.filter(plan_slot=slot).first()
+        message = f"{slot.order.pd_number} ยกเลิกเริ่มผลิตที่เครื่องนี้"
+        if log:
+            qty = log.quantity_finished
+            log.delete()   # คืนสต็อกสินค้า/วัตถุดิบ + หักยอดผลิตได้สะสม
+            message += f" — คืนยอดผลิตได้ {qty:,}"
+    _refresh_order_status(slot.order_id)
+    return message
+
+
+def _set_produced(body, slot, user):
+    _check_active(slot)
+    if not slot.started:
+        raise PlanError('ติ๊กเริ่มผลิตก่อนจึงจะกรอกผลิตได้')
+    try:
+        qty = int(str(body.get('qty')).strip().replace(',', ''))
+    except (TypeError, ValueError):
+        raise PlanError('ผลิตได้ต้องเป็นตัวเลขจำนวนเต็ม')
+    if qty < 0:
+        raise PlanError('ผลิตได้ต้องไม่ติดลบ')
+    if qty > PRODUCED_MAX:
+        raise PlanError(f"ผลิตได้มากเกินไป (ไม่เกิน {PRODUCED_MAX:,})")
+    log = ProductionLog.objects.select_for_update().filter(plan_slot=slot).first()
+    if qty == 0:
+        if log:
+            log.delete()
+        return f"{slot.order.pd_number} ผลิตได้ 0 — ลบรายการรับของผลิตเสร็จของการ์ดนี้แล้ว"
+    if log:
+        if log.quantity_finished == qty:
+            return 'ไม่มีอะไรเปลี่ยน'
+        log.quantity_finished = qty
+        log.save()
+    else:
+        ProductionLog.objects.create(
+            production_order=slot.order, plan_slot=slot, quantity_finished=qty, user=user,
+            notes=f"O5 {slot.plan_date.strftime('%d/%m/%Y')} {slot.machine.name}")
+    over = f" (เกินแผนการ์ดนี้ {qty - slot.quantity:,})" if qty > slot.quantity else ''
+    return f"{slot.order.pd_number} ผลิตได้ {qty:,} / {slot.quantity:,}{over} — บันทึกรับของในใบ PD แล้ว"
 
 
 def _set_capacity(body, day):
@@ -306,7 +412,8 @@ def _set_capacity(body, day):
 @staff_member_required
 @require_POST
 def production_plan_action(request):
-    """op: place (ลงใบจากกองรอ) / move (ย้าย/จัดลำดับ/เอาออก) / qty (แก้จำนวน) / capacity (เวลาเต็มของเครื่องในวัน)"""
+    """op: place (ลงใบจากกองรอ) / move (ย้าย/จัดลำดับ/เอาออก) / qty (แก้จำนวน) / capacity (เวลาเต็มของเครื่องในวัน)
+    / start (ติ๊ก-เอาติ๊กเริ่มผลิต) / produced (ผลิตได้ = แถวรับของผลิตเสร็จในใบ PD)"""
     if not request.user.has_perm('stocks.change_productionorder'):
         return JsonResponse({'error': 'ไม่มีสิทธิ์แก้ไขใบสั่งผลิต'}, status=403)
     try:
@@ -321,7 +428,7 @@ def production_plan_action(request):
     try:
         with transaction.atomic():
             slot = None
-            if op in ('move', 'qty'):
+            if op in ('move', 'qty', 'start', 'produced'):
                 slot = (ProductionPlanSlot.objects.select_for_update()
                         .select_related('machine', 'order', 'order__product', 'order__barcode_obj')
                         .filter(pk=int(body.get('slot_id'))).first())
@@ -338,6 +445,10 @@ def production_plan_action(request):
                 message = _set_qty(body, slot)
             elif op == 'capacity':
                 message = _set_capacity(body, day)
+            elif op == 'start':
+                message = _set_started(body, slot)
+            elif op == 'produced':
+                message = _set_produced(body, slot, request.user)
             else:
                 raise PlanError('ไม่รู้จักคำสั่งนี้')
     except PlanError as exc:
@@ -385,7 +496,7 @@ def production_plan_print(request):
 
     slots = list(ProductionPlanSlot.objects.filter(machine__in=machines, plan_date__gte=today,
                                                    order__status__in=PLAN_ACTIVE_STATUSES)
-                 .select_related('order', 'order__product', 'order__barcode_obj', 'machine')
+                 .select_related('order', 'order__product', 'order__barcode_obj', 'machine', 'production_log')
                  .order_by('plan_date', 'sequence', 'id'))
     unit_cache = {}
 
@@ -400,11 +511,13 @@ def production_plan_print(request):
         orders, total_hours = {}, Decimal('0')
         for slot in (s for s in slots if s.machine_id == m.pk):
             u = unit(slot.order, m.pk)
-            hours = slot.quantity * u if u is not None else None
+            qty = _counted(slot)
+            hours = qty * u if u is not None else None
             row = orders.setdefault(slot.order_id, {'order': slot.order, 'days': [], 'qty': 0, 'hours': Decimal('0')})
-            row['days'].append({'date': _thai_date(slot.plan_date), 'qty': f"{slot.quantity:,}",
+            row['days'].append({'date': _thai_date(slot.plan_date), 'qty': f"{qty:,}",
+                                'produced': bool(_produced_of(slot)),
                                 'hours': _num(hours) if hours is not None else '-'})
-            row['qty'] += slot.quantity
+            row['qty'] += qty
             row['hours'] += hours or 0
             total_hours += hours or 0
         rows = list(orders.values())
@@ -416,7 +529,7 @@ def production_plan_print(request):
                          'last_date': _thai_date(max(s.plan_date for s in slots if s.machine_id == m.pk)) if rows else ''})
 
     # โน้ต: ใบสั่งผลิตที่ยังลงเครื่องไม่ครบ และเครื่องในใบนี้ผลิตได้
-    planned_sum = dict(ProductionPlanSlot.objects.values('order_id').annotate(s=Sum('quantity')).values_list('order_id', 's'))
+    planned_sum = dict(ProductionPlanSlot.objects.values('order_id').annotate(s=Sum(_COUNTED_QTY)).values_list('order_id', 's'))
     pending = []
     for order in (ProductionOrder.objects.filter(status__in=PLAN_ACTIVE_STATUSES)
                   .select_related('product', 'barcode_obj').order_by('order_date', 'id')):

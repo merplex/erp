@@ -2083,10 +2083,11 @@ class ProductionOrder(models.Model):
             # มีบาร์โค้ด -> สูตรที่ชื่อตรงรหัสบาร์โค้ดก่อน (ไม่มีบาร์โค้ด = เหมือนเดิม: สูตรล่าสุดของสินค้า)
             self.bom = production_bom_for(self.product, self.barcode_obj)
 
-        # 3. ตรรกะสถานะ (ของเปรม)
+        # 3. ตรรกะสถานะ (ของเปรม) — ติ๊ก "เริ่มผลิต" ที่ O5 แล้ว ไม่ใช่ร่าง แม้ยังไม่มียอดผลิตได้
         if self.status not in ['Completed', 'Cancelled']:
+            started = bool(self.pk) and self.plan_slots.filter(started=True).exists()
             if self.quantity_actual <= 0:
-                self.status = 'Draft'
+                self.status = 'Started' if started else 'Draft'
             elif self.quantity_actual < self.quantity_planned:
                 self.status = 'Started'
             elif self.quantity_actual >= self.quantity_planned:
@@ -2115,43 +2116,53 @@ class ProductionLog(models.Model):
     notes = models.TextField(blank=True, verbose_name="หมายเหตุ")
     finished_date = models.DateTimeField(auto_now_add=True, verbose_name="วันเวลาที่เสร็จ")
     user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, verbose_name="ผู้บันทึก")
+    # มาจากช่อง "ผลิตได้" ของการ์ดใน O5 (1 ช่องแผน = 1 แถวรับ) แก้ที่ไหนอีกฝั่งเห็นตาม — ว่าง = กรอกเองในใบ PD
+    plan_slot = models.OneToOneField('ProductionPlanSlot', on_delete=models.SET_NULL, null=True, blank=True,
+                                     related_name='production_log', verbose_name="แผนงานผลิต (O5)")
+
+    def _apply_stock(self, qty):
+        """รับสินค้าสำเร็จรูปเข้า qty ชิ้น (ติดลบ = แก้จำนวนลง) + ตัดวัตถุดิบตามสัดส่วน + ยอดผลิตได้สะสม"""
+        prod_order = self.production_order
+
+        # 1. เพิ่มสต็อกสินค้าสำเร็จรูป (FG)
+        prod_order.product.stock_quantity += qty
+        prod_order.product.save()
+
+        # 2. 🎯 ตัดสต็อกวัตถุดิบ/Package จาก "รายการที่จองไว้ในใบ PD" (ไม่ใช่จาก BOM กลาง)
+        # วิธีนี้จะทำให้เปรมแก้จำนวนใช้จริงในหน้า PD ได้ และระบบจะตัดตามนั้น
+        usage_ratio = Decimal(str(qty)) / Decimal(str(prod_order.quantity_planned))
+
+        for usage in prod_order.material_usages.all():
+            # คำนวณยอดตัดจาก 'จำนวนที่ระบุไว้ในใบสั่งผลิต'
+            deduct_qty = usage.actual_qty_to_use * usage_ratio
+
+            # หักสต็อกจริงของวัตถุดิบตัวนั้น
+            usage.raw_material.stock_quantity -= deduct_qty
+            usage.raw_material.save()
+
+            # 🎯 วัตถุดิบที่ติ๊ก "เศษเสีย" ไว้ใน BOM — นอกจากตัดออกจากคลังหลักตามปกติแล้ว
+            # ให้ย้าย (บวก) จำนวนที่ตัดไปนั้นเข้าคลังเศษเสียด้วย
+            if usage.is_scrap:
+                scrap_wh = Warehouse.objects.filter(type='scrap').first()
+                if scrap_wh:
+                    _warehouse_adjust(usage.raw_material, scrap_wh, int(deduct_qty))
+
+            # ✅ บันทึกสะสมไว้ว่าตัดไปเท่าไหร่แล้ว เพื่อให้หน้า C1 คำนวณยอด "รอใช้" ได้แม่นยำ
+            usage.used_so_far += deduct_qty
+            usage.save()
+
+        # 3. อัปเดตยอดสะสมในใบสั่งผลิต
+        prod_order.quantity_actual += qty
+        prod_order.save()
 
     def save(self, *args, **kwargs):
         if not self.pk:
-            prod_order = self.production_order
-            
-            # 1. เพิ่มสต็อกสินค้าสำเร็จรูป (FG)
-            prod_order.product.stock_quantity += self.quantity_finished
-            prod_order.product.save()
-
-            # 2. 🎯 ตัดสต็อกวัตถุดิบ/Package จาก "รายการที่จองไว้ในใบ PD" (ไม่ใช่จาก BOM กลาง)
-            # วิธีนี้จะทำให้เปรมแก้จำนวนใช้จริงในหน้า PD ได้ และระบบจะตัดตามนั้น
-            usage_ratio = Decimal(str(self.quantity_finished)) / Decimal(str(prod_order.quantity_planned))
-            
-            # เปลี่ยนจาก prod_order.bom.items เป็น prod_order.material_usages
-            for usage in prod_order.material_usages.all():
-                # คำนวณยอดตัดจาก 'จำนวนที่ระบุไว้ในใบสั่งผลิต'
-                deduct_qty = usage.actual_qty_to_use * usage_ratio
-                
-                # หักสต็อกจริงของวัตถุดิบตัวนั้น
-                usage.raw_material.stock_quantity -= deduct_qty
-                usage.raw_material.save()
-
-                # 🎯 วัตถุดิบที่ติ๊ก "เศษเสีย" ไว้ใน BOM — นอกจากตัดออกจากคลังหลักตามปกติแล้ว
-                # ให้ย้าย (บวก) จำนวนที่ตัดไปนั้นเข้าคลังเศษเสียด้วย
-                if usage.is_scrap:
-                    scrap_wh = Warehouse.objects.filter(type='scrap').first()
-                    if scrap_wh:
-                        _warehouse_adjust(usage.raw_material, scrap_wh, int(deduct_qty))
-
-                # ✅ บันทึกสะสมไว้ว่าตัดไปเท่าไหร่แล้ว เพื่อให้หน้า C1 คำนวณยอด "รอใช้" ได้แม่นยำ
-                usage.used_so_far += deduct_qty
-                usage.save()
-
-            # 3. อัปเดตยอดสะสมในใบสั่งผลิต
-            prod_order.quantity_actual += self.quantity_finished
-            prod_order.save() 
-            
+            self._apply_stock(self.quantity_finished)
+        else:
+            # แก้จำนวนแถวเดิม (ใบ PD หรือช่อง "ผลิตได้" ใน O5) -> ปรับสต็อกเฉพาะส่วนต่าง
+            old = ProductionLog.objects.filter(pk=self.pk).values_list('quantity_finished', flat=True).first()
+            if old is not None and old != self.quantity_finished:
+                self._apply_stock(self.quantity_finished - old)
         super().save(*args, **kwargs)
 
     # ✅ เพิ่มจุดที่ 2: ฟังก์ชันสำหรับจัดการตอน "ลบ" รายการผลิต
@@ -5365,6 +5376,8 @@ class ProductionPlanSlot(models.Model):
     plan_date = models.DateField(db_index=True, verbose_name="วันที่")
     quantity = models.PositiveIntegerField(validators=[MinValueValidator(1)], verbose_name="จำนวน")
     sequence = models.PositiveIntegerField(default=0, verbose_name="ลำดับในเครื่อง")
+    # ติ๊กแล้ว = ใบสั่งผลิตไม่ใช่ร่าง + กรอก "ผลิตได้" ได้ (ยอดอยู่ที่ ProductionLog.plan_slot) ; เอาติ๊กออก = ลบแถวรับนั้น
+    started = models.BooleanField(default=False, verbose_name="เริ่มผลิต")
 
     class Meta:
         ordering = ['plan_date', 'sequence', 'id']

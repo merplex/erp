@@ -127,6 +127,19 @@
   .card .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
   .qty { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-top: 4px; }
   .tag { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 10px; background: var(--line); color: var(--text); }
+  .tag.st-start { background: var(--ok); color: #fff; }
+  .tag.st-mid { background: var(--warn); color: #fff; }
+  .card.started { border-left-color: var(--ok); }
+  /* toggle เริ่มผลิต */
+  .start { position: relative; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; margin-top: 6px; cursor: pointer; }
+  .start input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .start .sw { width: 30px; height: 17px; border-radius: 9px; background: var(--line); position: relative; transition: background .15s; flex: 0 0 auto; }
+  .start .sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: #fff; transition: left .15s; }
+  .start input:checked + .sw { background: var(--ok); }
+  .start input:checked + .sw::after { left: 15px; }
+  .start input:focus-visible + .sw { outline: 2px solid var(--primary); outline-offset: 1px; }
+  .start input:disabled + .sw { opacity: .6; }
+  .qty.done input { border-color: var(--ok); }
   .sortable-ghost { opacity: .35; }
   .sortable-chosen { box-shadow: 0 6px 16px rgba(0,0,0,.18); }
   .sortable-fallback { opacity: .9 !important; transform: rotate(1.5deg); pointer-events: none; }
@@ -369,19 +382,31 @@
     return '<div class="card' + (group ? '' : ' static') + '" data-key="p' + o.order_id + '" data-search="' + esc(searchText(o)) + '">' +
       '<div class="row1"><span class="pd"><a href="' + esc(o.url) + '" target="_blank" rel="noopener" draggable="false">' + esc(o.pd_number) + '</a></span></div>' +
       '<div class="prod">' + esc(o.product) + (o.barcode ? ' <span class="sub">(' + esc(o.barcode) + ')</span>' : '') + '</div>' +
-      '<div class="sub">รอลงเครื่อง <b>' + fmt(o.unplanned) + '</b> / ' + fmt(o.planned) + ' · ' + esc(o.status) + ' · ' + esc(o.order_date) + '</div>' +
+      '<div class="sub">รอลงเครื่อง <b>' + fmt(o.unplanned) + '</b> / ' + fmt(o.planned) + ' · ' + statusTag(o) + ' · ' + esc(o.order_date) + '</div>' +
       note + '</div>';
+  }
+
+  function statusTag(s) {
+    var cls = s.status === 'เริ่มผลิต' ? ' st-start' : (s.status === 'ระหว่างผลิต' ? ' st-mid' : '');
+    return '<span class="tag' + cls + '">' + esc(s.status) + '</span>';
   }
 
   function slotCard(s) {
     var dis = editable() ? '' : ' disabled';
-    return '<div class="card' + (s.hours == null ? ' warn' : '') + '" data-key="s' + s.id + '" data-search="' + esc(searchText(s)) + '">' +
+    var sdis = editable() && s.active ? '' : ' disabled';
+    return '<div class="card' + (s.hours == null ? ' warn' : '') + (s.started ? ' started' : '') + '" data-key="s' + s.id + '" data-search="' + esc(searchText(s)) + '">' +
       '<div class="row1"><span class="pd"><a href="' + esc(s.url) + '" target="_blank" rel="noopener" draggable="false">' + esc(s.pd_number) + '</a></span>' +
       '<span class="hrs">' + (s.hours != null ? fmt(s.hours) + ' ชม.' : '?') + '</span></div>' +
       '<div class="prod">' + esc(s.product) + (s.barcode ? ' <span class="sub">(' + esc(s.barcode) + ')</span>' : '') + '</div>' +
       '<label class="qty">จำนวน <input type="text" inputmode="numeric" autocomplete="off" value="' + s.qty + '" data-slot="' + s.id + '"' + dis + '>' +
       '<span class="sub">/ ' + fmt(s.planned) + '</span></label>' +
-      '<div class="sub">' + (s.unplanned > 0 ? 'รอลงอีก ' + fmt(s.unplanned) : 'ลงแผนครบแล้ว') + ' · ' + esc(s.status) + '</div>' +
+      (s.started
+        ? '<label class="qty' + (s.produced > 0 ? ' done' : '') + '">ผลิตได้ <input type="text" inputmode="numeric" autocomplete="off" value="' + s.produced + '" data-produced="' + s.id + '"' + sdis + '>' +
+          '<span class="sub">/ ' + fmt(s.qty) + '</span></label>'
+        : '') +
+      '<label class="start" title="ติ๊ก = เริ่มผลิตการ์ดนี้ (กรอกผลิตได้ = รับของผลิตเสร็จในใบ PD) · เอาติ๊กออก = ผลิตได้กลับเป็น 0">' +
+      '<input type="checkbox" data-start="' + s.id + '"' + (s.started ? ' checked' : '') + sdis + '><span class="sw"></span>เริ่มผลิต</label>' +
+      '<div class="sub">' + (s.unplanned > 0 ? 'รอลงอีก ' + fmt(s.unplanned) : 'ลงแผนครบแล้ว') + ' · ' + statusTag(s) + '</div>' +
       (s.hours == null ? '<div class="sub" style="color:var(--bad)">เครื่องนี้ไม่มีผลผลิตของสินค้านี้ใน O4 แล้ว</div>' : '') +
       '</div>';
   }
@@ -483,7 +508,7 @@
         disabled: !editable() || busy,
         draggable: '.card',
         // จับลากได้ทั้งการ์ด (รวมเลข PD) ยกเว้นช่องพิมพ์จำนวน — คลิกเลข PD เฉยๆ ยังเปิดใบสั่งผลิตได้
-        filter: 'input, .print-btn',
+        filter: 'input, .print-btn, label.start',
         preventOnFilter: false,
         // ไม่ใช้ native drag ของ browser (บางเครื่อง/Windows ลากไม่ติด, ลากโดนลิงก์กลายเป็นลากลิงก์)
         forceFallback: true,
@@ -583,7 +608,9 @@
   });
   document.getElementById('board').addEventListener('change', function (e) {
     var t = e.target;
-    if (t.dataset.slot) act({op: 'qty', slot_id: t.dataset.slot, qty: t.value});
+    if (t.dataset.start) act({op: 'start', slot_id: t.dataset.start, started: t.checked});
+    else if (t.dataset.produced) act({op: 'produced', slot_id: t.dataset.produced, qty: t.value});
+    else if (t.dataset.slot) act({op: 'qty', slot_id: t.dataset.slot, qty: t.value});
     else if (t.dataset.cap) act({op: 'capacity', machine_id: t.dataset.cap, hours: t.value});
   });
   document.getElementById('board').addEventListener('keydown', function (e) {

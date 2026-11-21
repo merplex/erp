@@ -1255,12 +1255,21 @@ class SalesDeliveryLogInline(UnfoldTabularInline):
 class ProductionLogInline(UnfoldTabularInline):
     model = ProductionLog
     extra = 1
-    fields = ('quantity_finished', 'user','notes', 'finished_date')
-    readonly_fields = ('user', 'finished_date')
+    fields = ('quantity_finished', 'user','notes', 'finished_date', 'plan_slot_display')
+    readonly_fields = ('user', 'finished_date', 'plan_slot_display')
     formfield_overrides = {
         models.CharField: {'widget': TextInput(attrs={'style': 'width: 120px;', 'placeholder': 'เลขใบส่งของ'})},
         models.TextField: {'widget': TextInput(attrs={'style': 'width: 200px;', 'placeholder': 'หมายเหตุ'})},
     }
+
+    @admin.display(description="จาก O5")
+    def plan_slot_display(self, obj):
+        # แถวที่มาจากช่อง "ผลิตได้" ใน O5 — แก้จำนวนตรงนี้ การ์ดใน O5 เปลี่ยนตาม (ลบแถว = ผลิตได้ 0)
+        slot = obj.plan_slot if obj and obj.pk and obj.plan_slot_id else None
+        if not slot:
+            return '-'
+        return format_html('<a href="/production-plan/?date={}" target="_blank">{} {}</a>',
+                           slot.plan_date.isoformat(), slot.plan_date.strftime('%d/%m/%Y'), slot.machine.name)
 
 # --- Helper ---
 def color_diff(diff):

@@ -790,3 +790,161 @@ class RebatePayoutDeductTests(TestCase):
         self.assertEqual(self.client.post(url, data).status_code, 302)
         self.assertEqual(self.status(self.payouts[0]), 'PAID')
         self.assertContains(self.client.get('/admin/stocks/rebatepayout/'), 'จ่ายแล้ว')
+
+
+class ProductionPlanStartedTests(TestCase):
+    """O5: toggle เริ่มผลิต + ช่องผลิตได้ <-> แถวรับของผลิตเสร็จ (ProductionLog) ในใบ PD"""
+
+    def setUp(self):
+        import json
+        from decimal import Decimal
+        from django.contrib.auth.models import User
+        from django.utils import timezone
+        from .models import (BOM, BOMIngredient, Machine, MachineProductCapacity, Product, ProductBarcode,
+                             ProductionOrder, ProductionPlanSlot)
+        self.json = json
+        self.user = User.objects.create_superuser('boss', 'b@example.test', 'x')
+        self.client.force_login(self.user)
+        self.material = Product.objects.create(name='เม็ดพลาสติก', stock_quantity=1000)
+        self.product = Product.objects.create(name='แก้ว', has_bom=True)
+        bc = ProductBarcode.objects.create(product=self.product, code='885')
+        bom = BOM.objects.create(name='885', product=self.product)
+        BOMIngredient.objects.create(bom=bom, material=self.material, quantity=Decimal('0.1'))
+        self.machine = Machine.objects.create(name='ฉีด 1', machine_type='ฉีด')
+        self.machine2 = Machine.objects.create(name='ฉีด 2', machine_type='ฉีด')
+        for m in (self.machine, self.machine2):
+            MachineProductCapacity.objects.create(machine=m, product=self.product, barcode_obj=bc, output_qty=1000, hours=1)
+        self.order = ProductionOrder(product=self.product, barcode_obj=bc, quantity_planned=5000)
+        self.order.save()
+        self.today = timezone.localdate()
+        self.slot = ProductionPlanSlot.objects.create(order=self.order, machine=self.machine, plan_date=self.today, quantity=1000)
+        self.slot2 = ProductionPlanSlot.objects.create(order=self.order, machine=self.machine2, plan_date=self.today, quantity=1000)
+
+    def act(self, **payload):
+        payload.setdefault('date', self.today.isoformat())
+        return self.client.post('/production-plan/action/', self.json.dumps(payload), content_type='application/json')
+
+    def card(self, resp, slot):
+        for m in resp.json()['board']['machines']:
+            for s in m['slots']:
+                if s['id'] == slot.pk:
+                    return s
+
+    def reload(self):
+        for o in (self.order, self.product, self.material, self.slot):
+            o.refresh_from_db()
+
+    def test_toggle_start_changes_status_and_labels(self):
+        r = self.act(op='start', slot_id=self.slot.pk, started=True)
+        self.assertEqual(r.status_code, 200)
+        self.reload()
+        self.assertEqual(self.order.status, 'Started')
+        self.assertEqual(self.card(r, self.slot)['status'], 'เริ่มผลิต')
+        self.assertEqual(self.card(r, self.slot2)['status'], 'ระหว่างผลิต')
+        r = self.act(op='start', slot_id=self.slot.pk, started=False)
+        self.reload()
+        self.assertEqual(self.order.status, 'Draft')
+        self.assertEqual(self.card(r, self.slot2)['status'], 'ร่าง')
+
+    def test_produced_creates_edits_and_removes_log_with_stock(self):
+        from .models import ProductionLog
+        self.act(op='start', slot_id=self.slot.pk, started=True)
+        r = self.act(op='produced', slot_id=self.slot.pk, qty='800')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.card(r, self.slot)['produced'], 800)
+        log = ProductionLog.objects.get(plan_slot=self.slot)
+        self.reload()
+        self.assertEqual((log.quantity_finished, self.order.quantity_actual, self.product.stock_quantity), (800, 800, 800))
+        self.assertEqual(self.material.stock_quantity, 1000 - 80)
+        # แก้ใน O5 -> แถวเดิม ปรับสต็อกเฉพาะส่วนต่าง
+        self.act(op='produced', slot_id=self.slot.pk, qty='1,000')
+        self.reload()
+        self.assertEqual(ProductionLog.objects.count(), 1)
+        self.assertEqual((self.order.quantity_actual, self.product.stock_quantity, self.material.stock_quantity), (1000, 1000, 900))
+        # เอาติ๊กออก -> ลบแถวรับ คืนสต็อก แต่ยังมีอีกการ์ด? ไม่มี -> ร่าง
+        self.act(op='start', slot_id=self.slot.pk, started=False)
+        self.reload()
+        self.assertFalse(ProductionLog.objects.exists())
+        self.assertEqual((self.order.quantity_actual, self.product.stock_quantity, self.order.status), (0, 0, 'Draft'))
+        self.assertEqual(self.material.stock_quantity, 1000)
+
+    def test_edit_log_in_pd_shows_in_o5_and_adjusts_stock(self):
+        from .models import ProductionLog
+        self.act(op='start', slot_id=self.slot.pk, started=True)
+        self.act(op='produced', slot_id=self.slot.pk, qty='800')
+        log = ProductionLog.objects.get(plan_slot=self.slot)
+        log.quantity_finished = 500
+        log.save()
+        self.reload()
+        self.assertEqual((self.order.quantity_actual, self.product.stock_quantity), (500, 500))
+        r = self.client.get(f'/production-plan/data/?date={self.today.isoformat()}')
+        card = [s for m in r.json()['machines'] for s in m['slots'] if s['id'] == self.slot.pk][0]
+        self.assertEqual(card['produced'], 500)
+        log.delete()
+        r = self.client.get(f'/production-plan/data/?date={self.today.isoformat()}')
+        card = [s for m in r.json()['machines'] for s in m['slots'] if s['id'] == self.slot.pk][0]
+        self.assertEqual((card['produced'], card['started']), (0, True))
+
+    def test_produced_updates_waiting_quantity(self):
+        # 5000 - 1000 - 1000 = 3000 รอลงเครื่อง
+        r = self.act(op='start', slot_id=self.slot.pk, started=True)
+        self.assertEqual(self.card(r, self.slot)['unplanned'], 3000)
+        r = self.act(op='produced', slot_id=self.slot.pk, qty='800')     # ขาด 200 กลับไปรอ
+        self.assertEqual(self.card(r, self.slot)['unplanned'], 3200)
+        self.assertEqual([o['unplanned'] for o in r.json()['board']['pool']], [3200])
+        r = self.act(op='produced', slot_id=self.slot.pk, qty='1200')    # เกิน 200 หักรอลง
+        self.assertEqual(self.card(r, self.slot)['unplanned'], 2800)
+        r = self.act(op='start', slot_id=self.slot.pk, started=False)     # เอาติ๊กออก = นับตามแผนการ์ด
+        self.assertEqual(self.card(r, self.slot)['unplanned'], 3000)
+
+    def test_produced_drives_machine_hours(self):
+        # 1000 ชิ้น / 1 ชม. ; การ์ด 1000 = 1 ชม.
+        def machine(resp):
+            return [m for m in resp.json()['board']['machines'] if m['id'] == self.machine.pk][0]
+        r = self.act(op='start', slot_id=self.slot.pk, started=True)
+        self.assertEqual((self.card(r, self.slot)['hours'], machine(r)['used']), (1.0, 1.0))   # ยังไม่กรอก = ตามแผน
+        r = self.act(op='produced', slot_id=self.slot.pk, qty='800')
+        self.assertEqual((self.card(r, self.slot)['hours'], machine(r)['used']), (0.8, 0.8))
+        # ใบเดิมลงซ้ำการ์ดที่กรอกผลิตได้แล้วไม่ได้ (ยอดที่เพิ่มจะไม่ถูกนับ)
+        self.assertEqual(self.act(op='place', order_id=self.order.pk, machine_id=self.machine.pk).status_code, 400)
+        # เวลาเต็ม 1 ชม. -> เหลือว่าง 0.2 ชม. ใบอื่นลงได้ 200 ชิ้น
+        from .models import ProductionOrder
+        other = ProductionOrder(product=self.product, barcode_obj=self.order.barcode_obj, quantity_planned=1000)
+        other.save()
+        self.act(op='capacity', machine_id=self.machine.pk, hours='1')
+        r = self.act(op='place', order_id=other.pk, machine_id=self.machine.pk)
+        self.assertEqual(r.status_code, 200, r.json())
+        self.assertEqual(machine(r)['used'], 1.0)
+        self.assertIn('200', r.json()['message'])
+        # แก้จำนวนการ์ดที่กรอกผลิตได้แล้ว ไม่กินเวลาเพิ่ม (เวลาคิดจากผลิตได้)
+        r = self.act(op='qty', slot_id=self.slot.pk, qty='3000')
+        self.assertEqual(r.status_code, 200, r.json())
+        self.assertEqual(machine(r)['used'], 1.0)
+        # พิมพ์ใบงาน: ยอดของการ์ดนี้ = ผลิตได้
+        html = self.client.get(f'/production-plan/print/?machine={self.machine.pk}').content.decode()
+        self.assertIn('ผลิตได้ 800 ชิ้น', html)
+
+    def test_bad_inputs_never_500(self):
+        self.act(op='start', slot_id=self.slot.pk, started=True)
+        for bad in ('abc', '-1', '1.5', '', None, '9' * 30, {'x': 1}):
+            r = self.act(op='produced', slot_id=self.slot.pk, qty=bad)
+            self.assertEqual(r.status_code, 400, bad)
+        r = self.act(op='produced', slot_id=self.slot2.pk, qty='10')   # ยังไม่ติ๊ก
+        self.assertEqual(r.status_code, 400)
+        r = self.act(op='start', slot_id='x', started=True)
+        self.assertEqual(r.status_code, 400)
+
+    def test_started_card_cannot_move_or_be_removed(self):
+        self.act(op='start', slot_id=self.slot.pk, started=True)
+        self.assertEqual(self.act(op='move', slot_id=self.slot.pk, machine_id=None).status_code, 400)
+        self.assertEqual(self.act(op='move', slot_id=self.slot.pk, machine_id=self.machine2.pk).status_code, 400)
+        self.assertEqual(self.act(op='qty', slot_id=self.slot.pk, qty='0').status_code, 400)
+        self.assertEqual(self.act(op='move', slot_id=self.slot.pk, machine_id=self.machine.pk, position=1).status_code, 200)
+
+    def test_past_day_needs_unlock(self):
+        import datetime
+        from .models import ProductionPlanSlot
+        past = ProductionPlanSlot.objects.create(order=self.order, machine=self.machine,
+                                                 plan_date=self.today - datetime.timedelta(days=1), quantity=100)
+        self.assertEqual(self.act(op='start', slot_id=past.pk, started=True).status_code, 400)
+        self.assertEqual(self.act(op='start', slot_id=past.pk, started=True, allow_past=True).status_code, 200)
