@@ -770,6 +770,17 @@ class ProductBarcodeInline(UnfoldTabularInline):
     verbose_name = "บาร์โค้ดสินค้า"
     verbose_name_plural = "บาร์โค้ดทั้งหมดของสินค้านี้"
 
+def sales_contract_filter(request):
+    """autocomplete สินค้า/บาร์โค้ดในใบสั่งขาย: js/sales_order_customer_filter.js แนบ customer_id ของลูกค้าที่เลือกอยู่
+    คืน queryset สัญญาราคาของลูกค้า ถ้าลูกค้าติ๊ก "จำหน่ายเฉพาะสินค้าที่มีสัญญาเท่านั้น" (ไม่กรอง = None)"""
+    customer_id = (request.GET.get('customer_id') or '').strip()
+    if request.GET.get('model_name') != 'salesitem' or not customer_id.isdigit():
+        return None
+    if not Customer.objects.filter(pk=customer_id, sell_contract_only=True).exists():
+        return None
+    return CustomerProductContract.objects.filter(customer_id=customer_id)
+
+
 @admin.register(ProductBarcode)
 class ProductBarcodeAdmin(UnfoldModelAdmin):
     search_fields = ['code', 'product__name', 'unit_name']
@@ -799,6 +810,14 @@ class ProductBarcodeAdmin(UnfoldModelAdmin):
                 from django.db.models import Q
                 queryset = queryset.filter(Q(product__product_suppliers__supplier_id=supplier_id)
                                            | Q(product__is_product=False)).distinct()
+            # ใบสั่งขาย: ลูกค้าติ๊ก "จำหน่ายเฉพาะสินค้าที่มีสัญญาเท่านั้น" -> เฉพาะบาร์โค้ดที่มีราคาสัญญา
+            # (สัญญาที่ไม่ระบุบาร์โค้ด = ทุกบาร์โค้ดของสินค้านั้น) + รายการที่ไม่ใช่สต็อก
+            contracts = sales_contract_filter(request)
+            if contracts is not None:
+                queryset = queryset.filter(
+                    models.Q(pk__in=contracts.exclude(barcode__isnull=True).values('barcode_id'))
+                    | models.Q(product_id__in=contracts.filter(barcode__isnull=True).values('product_id'))
+                    | models.Q(product__is_product=False)).distinct()
         return queryset, use_distinct
 
 class ProductSupplierForm(forms.ModelForm):
@@ -1670,6 +1689,10 @@ class ProductAdmin(ColumnTotalsMixin, DetailedHistoryMixin, ExportToExcelMixin, 
             # O2 ใบสั่งผลิต: ช่องสินค้า (และตัวกรองสินค้าในหน้ารายการ) เฉพาะสินค้าที่ติ๊ก มีBOM
             if request.GET.get('model_name') in ('productionorder', 'bom'):
                 queryset = queryset.filter(has_bom=True)
+            # ใบสั่งขาย: ลูกค้าติ๊ก "จำหน่ายเฉพาะสินค้าที่มีสัญญาเท่านั้น" -> เฉพาะสินค้าที่มีราคาสัญญา + รายการที่ไม่ใช่สต็อก
+            contracts = sales_contract_filter(request)
+            if contracts is not None:
+                queryset = queryset.filter(Q(pk__in=contracts.values('product_id')) | Q(is_product=False)).distinct()
             supplier_id = request.GET.get('supplier_id', '').strip()
 
             # ✅ วิธีหลัก: JS (purchase_order_supplier_filter.js) ส่ง supplier_id ของ supplier
@@ -2942,7 +2965,7 @@ class SalesOrderAdmin(ColumnTotalsMixin, DetailedHistoryMixin, ExportToExcelMixi
         # submit event ของฟอร์มหลักไว้ก่อน (เพื่อรอ auto-save ที่ยังค้างอยู่ให้เสร็จก่อนค่อยปล่อยให้
         # submit จริง) ถ้าโหลดสลับกัน ตัวกันกด submit ซ้ำใน smart_delivery_inline.js จะบล็อคการ
         # re-submit ทีหลังของมันไปด้วย (เพราะ set flag "submitted" ไปแล้วตั้งแต่รอบแรก)
-        js = ('js/admin_sum_selected.js', 'js/delivery_barcode_select2.js', 'js/smart_delivery_inline.js', 'js/sales_item_barcode_autofill.js', 'js/product_barcode_sync.js', 'js/sales_item_row_number.js', 'js/sales_item_autocomplete_delay.js', 'js/sales_item_add_count.js')
+        js = ('js/admin_sum_selected.js', 'js/delivery_barcode_select2.js', 'js/smart_delivery_inline.js', 'js/sales_item_barcode_autofill.js', 'js/product_barcode_sync.js', 'js/sales_item_row_number.js', 'js/sales_item_autocomplete_delay.js', 'js/sales_item_add_count.js', 'js/sales_order_customer_filter.js')
 
 
 def _receipt_line_items(deliveries):
@@ -5163,7 +5186,7 @@ class FinanceReportAdmin(ColumnTotalsMixin, ExportToExcelMixin, DocumentLockMixi
 @admin.register(IncomeReport)
 class IncomeReportAdmin(ColumnTotalsMixin, ExportToExcelMixin, DocumentLockMixin, UnfoldModelAdmin):
     # ✅ ปรับ list_display ให้เอาตัวที่มีสีมาโชว์เลย จะได้ดูง่ายๆ
-    list_display = ('so_number', 'get_po_no_customer', 'get_customer_truncated', 'get_grand_total_display', 'get_balance_due_display', 'payment_status')
+    list_display = ('get_iv_numbers', 'so_number', 'get_po_no_customer', 'get_customer_truncated', 'get_grand_total_display', 'get_balance_due_display', 'payment_status')
     list_filter = (
         ('order_date', DjangoDateRangeFilter),
         ('payment_status', MultipleChoicesDropdownFilter),
@@ -5174,8 +5197,14 @@ class IncomeReportAdmin(ColumnTotalsMixin, ExportToExcelMixin, DocumentLockMixin
         payment_account_filter('payments', "บัญชีที่รับเงิน"),
     )
     list_filter_submit = True
-    search_fields = ('so_number', 'customer__company_name')
+    search_fields = ('so_number', 'customer__company_name', 'receipts__receipt_number')
     actions = [settle_income_special, sell_factoring, 'export_to_excel']
+
+    @admin.display(description="ใบส่งสินค้า")
+    def get_iv_numbers(self, obj):
+        # IV ที่ยังไม่ยกเลิกของ SO (prefetch ใน get_queryset) — หลายใบขึ้นบรรทัดละใบ
+        ivs = [r.receipt_number for r in obj.receipts.all() if not r.is_cancelled and r.receipt_number]
+        return format_html_join(mark_safe('<br>'), '{}', ((n,) for n in ivs)) if ivs else '-'
 
     def get_queryset(self, request):
         from django.db.models import Sum, F, ExpressionWrapper, DecimalField as DField, Q
@@ -5186,7 +5215,10 @@ class IncomeReportAdmin(ColumnTotalsMixin, ExportToExcelMixin, DocumentLockMixin
                  .values('t')[:1])
         paid = (SalesPayment.objects.filter(order=OuterRef('pk'), amount__gt=0).order_by().values('order')
                 .annotate(t=Sum('amount')).values('t')[:1])
-        return super().get_queryset(request).select_related('customer').annotate(
+        from django.db.models import Prefetch
+        return super().get_queryset(request).select_related('customer').prefetch_related(
+            Prefetch('receipts', queryset=SalesReceipt.objects.order_by('shipped_date', 'id')
+                     .only('id', 'sales_order_id', 'receipt_number', 'is_cancelled', 'shipped_date'))).annotate(
             _total_items_price=Subquery(items, output_field=DField()),
             _total_paid=Subquery(paid, output_field=DField()),
             _credited=Coalesce(Subquery(

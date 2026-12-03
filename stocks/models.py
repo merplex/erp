@@ -277,6 +277,11 @@ class Customer(models.Model):
         limit_choices_to={'is_active': True}, verbose_name="บัญชีรับโอน",
         help_text="บัญชีที่ลูกค้าโอนเงินเข้า (รับเงินจาก A1/A2 และรายการรับเงินที่ไม่ได้เลือกบัญชีจะเข้าบัญชีนี้) "
                   "— ถ้าเป็นบัญชีแฟคตอริ่ง ยอดทั้งหมดเข้าแฟคตอริ่งก่อนแล้วโอนต่อเข้าบัญชีที่ผูกไว้ และใช้กับ action \"ขายแฟคตอริ่ง\"")
+    # ใบสั่งขาย: ช่องบาร์โค้ด/สินค้าแสดงเฉพาะที่มีราคาสัญญากับลูกค้านี้ (ProductBarcodeAdmin/ProductAdmin.get_search_results
+    # + js/sales_order_customer_filter.js) — รายการที่ไม่ใช่สินค้า (ค่าบริการ) เลือกได้เสมอ
+    sell_contract_only = models.BooleanField(
+        default=True, verbose_name="จำหน่ายเฉพาะสินค้าที่มีสัญญาเท่านั้น",
+        help_text="ติ๊ก = ตอนเปิดใบสั่งขาย ช่องเลือกสินค้าแสดงเฉพาะรายการที่มีราคาสัญญากับลูกค้านี้ (ด้านล่าง)")
     class Meta: verbose_name_plural = "S1. ลูกค้า (Customer)"
 
 # 4. รายการสินค้า

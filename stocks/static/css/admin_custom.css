@@ -326,3 +326,11 @@ li.font-semibold.text-primary-600 a {
 #filter-form button[type="submit"]:hover {
     background-color: rgb(3 105 161) !important;
 }
+
+/* ลูกค้า: ป้ายของช่องติ๊กยาว (ครบกำหนดตรงวันหยุด… / จำหน่ายเฉพาะสินค้าที่มีสัญญา…) ไม่ต้องบีบเหลือคอลัมน์แคบจนตัดหลายบรรทัด */
+.field-shift_weekend_to_monday .min-w-32,
+.field-sell_contract_only .min-w-32 {
+    width: auto !important;
+    min-width: 0 !important;
+    white-space: nowrap;
+}
