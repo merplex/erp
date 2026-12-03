@@ -4269,6 +4269,39 @@ def create_factoring_payments(order, receipt=None, advance_date=None):
         return _create_factoring_payments(order, receipt, advance_date)
 
 
+def create_factoring_payments_bulk(pairs, advance_date=None):
+    """ขายแฟคตอริ่งหลายใบพร้อมกัน — สร้างแถวทุกใบก่อน (ปิด signal รายแถว) แล้วคำนวณค่าธรรมเนียม/ดอกเบี้ย/ยอดโอน
+    ครั้งเดียวตอนจบ (ทีละใบผ่าน signal = คำนวณใหม่ทั้งระบบทุกแถว ช้าจน timeout) — คืน [(order, receipt, ok, msg)]"""
+    from django.db import transaction
+    results, created = [], []
+    with transaction.atomic():
+        _factoring_bulk.active, _factoring_bulk.rebuild = True, False
+        try:
+            for order, receipt in pairs:
+                SalesOrder.objects.select_for_update().filter(pk=order.pk).exists()
+                ok, msg = _create_factoring_payments(order, receipt, advance_date)
+                results.append((order, receipt, ok, msg))
+                if ok:
+                    created.append((order.pk, receipt.pk if receipt is not None else None))
+            if created:
+                q = models.Q(pk__in=[])
+                for order_id, receipt_id in created:
+                    q |= models.Q(order_id=order_id, receipt_id=receipt_id)
+                rows = list(SalesPayment.objects.exclude(factoring_role='').filter(q).select_related('order'))
+                batches = {(p.bank_account_id, _as_date(p.payment_date), p.order.customer_id)
+                           for p in rows if p.factoring_role == 'ADVANCE' and p.bank_account_id}
+                months = {(p.order.customer_id, _month_of(p.factoring_customer_paid_date))
+                          for p in rows if p.factoring_role == 'REMAINDER'}
+                sync_factoring_advance(0, batches)
+                for customer_id, month in sorted(months, key=lambda x: (x[0] or 0, x[1] or datetime.date.min)):
+                    resync_factoring_month(customer_id, month)
+        finally:
+            _factoring_bulk.active = False
+        if created:
+            _rebuild_factoring_transfers()
+    return results
+
+
 def _create_factoring_payments(order, receipt, advance_date):
     customer = order.customer
     account = customer.receiving_account if customer else None
@@ -4313,6 +4346,15 @@ def _create_factoring_payments(order, receipt, advance_date):
 def _factoring_ref(p):
     # อ้างอิงเลข IV (ขายราย IV) — สมุดบัญชีแฟคตอริ่งเรียงรายการตามเลข IV ในวันเดียวกัน
     return (p.receipt.receipt_number if p.receipt_id else '') or p.order.so_number or ''
+
+
+def _factoring_doc_ref(p):
+    """เลขที่แสดงในเอกสารรับซื้อหนี้/ชำระหนี้: ใบ IV — ขายทั้ง SO = ทุก IV ของ SO (ยังไม่ออก IV = เลข SO)"""
+    if p.receipt_id:
+        return p.receipt.receipt_number or p.order.so_number or ''
+    ivs = [n for n in p.order.receipts.filter(is_cancelled=False).order_by('shipped_date', 'id')
+           .values_list('receipt_number', flat=True) if n]
+    return ', '.join(ivs) or p.order.so_number or ''
 
 
 def _factoring_base(p):
@@ -4615,7 +4657,7 @@ def factoring_document_rows(account, day=None):
         interest, days = factoring_interest_amount(a.amount, r.factoring_rate if r else 0, a.payment_date, paid)
         rows.append({
             'date': _as_date(a.payment_date), 'customer': a.order.customer, 'paid_date': paid,
-            'ref': _factoring_ref(a), 'full': round_money(a.amount + (r.amount if r else 0)),
+            'ref': _factoring_doc_ref(a), 'full': round_money(a.amount + (r.amount if r else 0)),
             'advance': round_money(a.amount), 'days': days,
             # หักภายหลัง: เอกสารวันเบิกยังไม่หักดอกเบี้ย (ยอดในคอลัมน์ = ประมาณการ)
             'interest': round_money(a.factoring_interest) if a.factoring_interest_upfront else interest,
@@ -4673,7 +4715,7 @@ def factoring_settlement(account, day):
         g = groups.setdefault(customer.pk if customer else 0, {'customer': customer, 'rows': [], 'paid_dates': set()})
         g['paid_dates'].add(paid)
         g['rows'].append({
-            'ref': _factoring_ref(r), 'full': round_money(r.amount + (a.amount if a else 0)),
+            'ref': _factoring_doc_ref(r), 'full': round_money(r.amount + (a.amount if a else 0)),
             'advance': round_money(a.amount if a else 0), 'paid_date': paid, 'due_date': due,
             'days': (_as_date(paid) - _as_date(due)).days if paid and due else 0,
             'extra': max(charge, Decimal(0)), 'refund': max(-charge, Decimal(0)),

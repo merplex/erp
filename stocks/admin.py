@@ -2218,9 +2218,7 @@ def factoring_confirm(modeladmin, request, pairs, action_name, selected_ids):
     valid = form.is_bound and form.is_valid()
     if 'apply' in request.POST and valid:
         created = 0
-        for order, receipt in pairs:
-            with transaction.atomic():
-                ok, msg = create_factoring_payments(order, receipt, form.cleaned_data['advance_date'])
+        for _order, _receipt, ok, msg in create_factoring_payments_bulk(pairs, form.cleaned_data['advance_date']):
             if ok:
                 created += 1
             else:
@@ -8778,6 +8776,7 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
                         bank_account__account_type='FACTORING', bank_account__linked_account_id=txn.bank_account_id,
                         payment_date=txn.txn_date).exclude(factoring_net=0).select_related(*sales_related)
                     .order_by('bank_account__name', 'id')]
+            rows.sort(key=lambda r: (str(r['account']), r['receipts'] or r['doc']))
             tax = factoring_wht_by_day().get((txn.bank_account_id, txn.txn_date))
             if tax:
                 rows.append({'doc': '', 'url': '', 'party': '', 'receipts': '', 'account': '', 'date': txn.txn_date,
