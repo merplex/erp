@@ -1009,8 +1009,45 @@ class PurchaseReceiptLogInline(UnfoldTabularInline):
         if self._lock_reason(obj): return False
         return super().has_delete_permission(request, obj)
 
+class SalesItemContractFormSet(forms.BaseInlineFormSet):
+    """ลูกค้าติ๊ก "จำหน่ายเฉพาะสินค้าที่มีสัญญาเท่านั้น" -> รายการขายที่ไม่มีราคาสัญญากับลูกค้านี้บันทึกไม่ได้ (ขึ้นที่แถวนั้น)
+    ตรวจเฉพาะแถวใหม่/แถวที่เปลี่ยนสินค้า และทุกแถวถ้าเปลี่ยนลูกค้า — ใบเก่าที่ไม่ได้แตะยังบันทึกได้เหมือนเดิม
+    กฎเดียวกับตัวเลือกในช่อง (sales_contract_filter): บาร์โค้ดในสัญญา / สินค้าในสัญญาที่ไม่ระบุบาร์โค้ด / รายการที่ไม่ใช่สต็อก"""
+
+    def clean(self):
+        super().clean()
+        so = self.instance
+        customer = getattr(so, 'customer', None) if so.customer_id else None
+        if customer is None or not customer.sell_contract_only:
+            return
+        old_customer = (SalesOrder.objects.filter(pk=so.pk).values_list('customer_id', flat=True).first()
+                        if so.pk else None)
+        customer_changed = bool(so.pk) and old_customer != so.customer_id
+        contracts = CustomerProductContract.objects.filter(customer=customer)
+        barcode_ids = set(contracts.exclude(barcode__isnull=True).values_list('barcode_id', flat=True))
+        product_ids = set(contracts.filter(barcode__isnull=True).values_list('product_id', flat=True))
+        for form in self.forms:
+            data = getattr(form, 'cleaned_data', None)
+            if not data or data.get('DELETE'):
+                continue
+            barcode, product = data.get('barcode_obj'), data.get('product')
+            if barcode is None and product is None:
+                continue
+            if not (form.instance.pk is None or customer_changed
+                    or {'barcode_obj', 'product'} & set(form.changed_data)):
+                continue
+            product = barcode.product if barcode is not None else product
+            if (barcode is not None and barcode.pk in barcode_ids) or product.pk in product_ids \
+                    or not product.is_product:
+                continue
+            form.add_error('barcode_obj' if barcode is not None else 'product',
+                           f"ไม่มีราคาสัญญากับลูกค้า {customer.company_name} — ลบแถวนี้หรือเลือกสินค้าอื่น "
+                           f"(หรือเอาติ๊ก \"จำหน่ายเฉพาะสินค้าที่มีสัญญาเท่านั้น\" ที่ลูกค้าออก)")
+
+
 class SalesItemInline(UnfoldTabularInline):
     model = SalesItem
+    formset = SalesItemContractFormSet
     autocomplete_fields = ['barcode_obj', 'product', 'bom']
     extra = 1
 
