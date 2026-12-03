@@ -14,6 +14,7 @@ from django.dispatch import receiver
 import random # ✅ เพิ่มไว้บนสุดของไฟล์
 import datetime
 import re
+import threading
 
 
 def round_money(value):
@@ -3764,6 +3765,8 @@ def sync_purchase_payment_ledger(sender, instance, **kwargs):
 def _refresh_order_payment_status(sender, instance, **kwargs):
     # สถานะการเงิน PO/SO คำนวณจากรายการจ่าย/รับเงินเทียบยอดสุทธิเสมอ ไม่ว่าเพิ่ม/แก้/ลบจากหน้าไหน
     # (SalesPayment.save อัปเดตเองอยู่แล้ว / ลบใบทั้งใบ -> ไม่มีใบให้อัปเดต)
+    if sender is SalesPayment and _in_factoring_bulk():
+        return  # cancel_factoring_sales อัปเดตเองตอนจบ
     if sender in (PurchasePaymentLog, PurchaseItem):
         order = PurchaseOrder.objects.filter(pk=instance.purchase_order_id).first()
     else:
@@ -4325,7 +4328,22 @@ def _factoring_transfer(fx, p, net, label):
     SalesPayment.objects.filter(pk=p.pk).update(factoring_net=net)
 
 
+# ยกเลิกขายแฟคตอริ่งทีละหลายใบ: ปิด signal รายแถว (คำนวณใหม่ทั้งระบบทุกแถว = ช้าจน timeout) แล้วคำนวณครั้งเดียวตอนจบ
+_factoring_bulk = threading.local()
+
+
+def _in_factoring_bulk():
+    return getattr(_factoring_bulk, 'active', False)
+
+
 def rebuild_factoring_transfers():
+    if _in_factoring_bulk():
+        _factoring_bulk.rebuild = True
+        return
+    _rebuild_factoring_transfers()
+
+
+def _rebuild_factoring_transfers():
     """ฝั่งบัญชีที่ผูก (เช่น SCB): รับโอนจากแฟคตอริ่ง 1 รายการต่อวัน (ในสมุดบัญชีจริงขึ้นก้อนเดียว ไม่แยกตาม IV)
     ยอด = ผลรวม factoring_net ของแถวรับเงินในบัญชีแฟคตอริ่งที่ผูกบัญชีนี้ วันนั้น
     แก้แถวเดิมเฉพาะวันที่ยอดเปลี่ยน (เลขแถวคงเดิม) วันที่ไม่มียอดแล้วลบทิ้ง"""
@@ -4478,22 +4496,35 @@ def factoring_sale_rows(keys):
 
 
 def cancel_factoring_sales(keys):
-    """ยกเลิกการขายแฟคตอริ่ง = ลบแถวเบิกล่วงหน้า + ส่วนที่เหลือ — signal ของ SalesPayment จัดการต่อเอง:
-    สถานะ SO, รายการในสมุดแฟคตอริ่ง, รับโอนรายวันในบัญชีที่ผูก (+ ค่าธรรมเนียมโอน/ค่าอื่นๆ ที่กรอกไว้ ถ้าวันนั้นไม่เหลือยอด),
-    ค่าธรรมเนียม (คิดขั้นต่ำของ Batch ใหม่) / ดอกเบี้ย, หัก DC-Rebate ของเดือน
+    """ยกเลิกการขายแฟคตอริ่ง = ลบแถวเบิกล่วงหน้า + ส่วนที่เหลือ แล้วคำนวณใหม่ครั้งเดียว (ไม่ใช่ทีละแถวผ่าน signal):
+    ค่าธรรมเนียม (ขั้นต่ำของ Batch) / ดอกเบี้ย ของใบอื่นใน Batch เดียวกัน, รอบเดือนหัก DC-Rebate ของส่วนที่เหลือ,
+    สถานะ SO, รายการในสมุดแฟคตอริ่ง, รับโอนรายวันในบัญชีที่ผูก (+ ค่าธรรมเนียมโอน/ค่าอื่นๆ ที่กรอกไว้ ถ้าวันนั้นไม่เหลือยอด)
     ภาษีหัก ณ ที่จ่ายที่กรอก/เคลียร์ไว้ในเอกสารรับซื้อหนี้: เอกสารที่ไม่เหลือการขาย -> ลบทิ้ง,
     ภาษีส่วนที่ยกเลิกที่เคยบวกเข้าเอกสารอื่นแล้ว -> หักออกจากเอกสารนั้น — คืน จำนวนการขายที่ยกเลิก"""
     from django.db import transaction
     with transaction.atomic():
-        rows = list(factoring_sale_rows(keys).select_related('bank_account').order_by('id'))
+        rows = list(factoring_sale_rows(keys).select_related('bank_account', 'order').order_by('id'))
         if not rows:
             return 0
         docs = {(p.bank_account, _as_date(p.payment_date)) for p in rows
                 if p.factoring_role == 'ADVANCE' and p.bank_account_id}
         before = {(a.pk, day): _factoring_day_wht_base(a, day) for a, day in docs}
         cancelled = {(p.order_id, p.receipt_id) for p in rows}
-        for p in rows:
-            p.delete()
+        order_ids = {p.order_id for p in rows}
+        batches = {(p.bank_account_id, _as_date(p.payment_date), p.order.customer_id)
+                   for p in rows if p.factoring_role == 'ADVANCE' and p.bank_account_id}
+        months = {(p.order.customer_id, _month_of(p.factoring_customer_paid_date))
+                  for p in rows if p.factoring_role == 'REMAINDER'}
+        _factoring_bulk.active, _factoring_bulk.rebuild = True, False
+        try:
+            SalesPayment.objects.filter(pk__in=[p.pk for p in rows]).delete()
+            sync_factoring_advance(0, batches)  # ใบที่เหลือใน Batch เดิม: ค่าธรรมเนียม/ดอกเบี้ย/ยอดโอนเบิก
+            for customer_id, month in sorted(months, key=lambda x: (x[0] or 0, x[1] or datetime.date.min)):
+                resync_factoring_month(customer_id, month)
+            for order in SalesOrder.objects.filter(pk__in=order_ids):
+                order.update_payment_status()
+        finally:
+            _factoring_bulk.active = False
         for account, day in docs:
             adj = FactoringDocAdjustment.objects.filter(bank_account=account, doc_date=day).first()
             if adj is None:
@@ -4510,7 +4541,7 @@ def cancel_factoring_sales(keys):
             elif target is not None and target.pk == adj.pk and removed > 0 and adj.wht_amount:
                 adj.wht_amount = max(adj.wht_amount - removed, Decimal(0))
                 adj.save(update_fields=['wht_amount'])
-        rebuild_factoring_transfers()
+        _rebuild_factoring_transfers()
     return len(cancelled)
 
 
@@ -5071,6 +5102,8 @@ def _remainder_paid_date_from_payment_date(sender, instance, **kwargs):
 @receiver(post_save, sender=SalesPayment)
 @receiver(post_delete, sender=SalesPayment)
 def _factoring_resync(sender, instance, **kwargs):
+    if _in_factoring_bulk():
+        return
     try:
         customer_id = instance.order.customer_id
     except SalesOrder.DoesNotExist:
