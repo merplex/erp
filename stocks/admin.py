@@ -8564,10 +8564,18 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
     def cancel_factoring_sale(self, request, queryset):
         """แถวแฟคตอริ่งที่เลือก (เบิก/ส่วนที่เหลือ/รับโอนรายวัน/ค่าธรรมเนียม/ดอกเบี้ย) -> ยกเลิกการขายทั้งรายการที่อยู่เบื้องหลัง
         หน้ายืนยันแสดงทุกการขายที่จะยกเลิกก่อน (รับโอนรายวัน 1 แถว อาจรวมหลายใบ)"""
-        keys = factoring_sales_of_txns(queryset.select_related('charge_parent'))
-        if not keys:
-            self.message_user(request, "รายการที่เลือกไม่ใช่รายการขายแฟคตอริ่ง (เลือกแถวเบิกล่วงหน้า / ส่วนที่เหลือ / "
-                                       "รับโอนจากแฟคตอริ่ง / ค่าธรรมเนียม / ดอกเบี้ยแฟคตอริ่ง)", messages.WARNING)
+        keys, rejected = factoring_sales_of_txns(
+            queryset.select_related('charge_parent', 'factoring_payment', 'bank_account'))
+        if rejected:
+            # เลือกแถวอื่นปนมา (เช่น ส่วนที่เหลือที่แฟคตอริ่งจ่ายคืนตอนครบกำหนด) -> ไม่ทำอะไรเลย ให้เลือกใหม่
+            lines = format_html_join('', '<li>{} {} {}: {} — <b>{}</b></li>', (
+                (f"{t.txn_date:%d/%m/%Y}", t.bank_account.name if t.bank_account_id else '', f"{t.amount:,.2f}",
+                 t.description, why) for t, why in rejected[:20]))
+            more = f"<li>… และอีก {len(rejected) - 20} รายการ</li>" if len(rejected) > 20 else ''
+            self.message_user(request, format_html(
+                "⚠️ ยังไม่ได้ยกเลิกอะไร — action นี้ยกเลิกได้เฉพาะรายการขายแฟคตอริ่ง (รับซื้อหนี้: โอนเข้า…เบิกล่วงหน้า, "
+                "ค่าธรรมเนียม, ดอกเบี้ย/รับโอนวันเงินเบิกเข้า) แต่เลือกรายการอื่นมาด้วย {} รายการ:<ul>{}{}</ul>"
+                "เอาออกแล้วเลือกใหม่", len(rejected), lines, mark_safe(more)), messages.ERROR)
             return None
         if 'apply' in request.POST:
             count = cancel_factoring_sales(keys)

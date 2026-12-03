@@ -4428,32 +4428,45 @@ def _factoring_day_wht_base(account, day):
 
 
 def factoring_sales_of_txns(txns):
-    """รายการเดินบัญชี (M2) ที่เลือก -> การขายแฟคตอริ่งที่อยู่เบื้องหลัง {(order_id, receipt_id)}
-    receipt_id=None = ขายทั้ง SO / แถวที่ไม่เกี่ยวกับการขายแฟคตอริ่งไม่นับ
-    - แถวเบิกล่วงหน้า/ส่วนที่เหลือ (ราย IV ในสมุดแฟคตอริ่ง) -> การขายของแถวนั้น
-    - รับโอนจากแฟคตอริ่ง (รวมวันละรายการในบัญชีที่ผูก) -> ทุกการขายที่โอนเข้าวันนั้น
-    - ค่าธรรมเนียม / ดอกเบี้ย / ค่าโอนสิทธิส่งคืน (รวมวันละรายการ) -> ทุกการขายที่มียอดนั้นวันนั้น
-    - ค่าธรรมเนียมโอน/ค่าอื่นๆ ที่กรอกในรายการ -> ตามแถวแม่"""
-    fx = SalesPayment.objects.exclude(factoring_role='')
-    keys = set()
+    """รายการเดินบัญชี (M2) ที่เลือก -> การขายแฟคตอริ่ง (ฝั่งรับซื้อหนี้) ที่อยู่เบื้องหลัง
+    คืน (keys {(order_id, receipt_id)}, rejected [(แถว, เหตุผล)]) — receipt_id=None = ขายทั้ง SO
+    นับเฉพาะแถวฝั่งรับซื้อหนี้ (วันเงินเบิกเข้า): เบิกล่วงหน้า / ค่าธรรมเนียม / ดอกเบี้ยหักทันที / รับโอนวันเงินเบิกเข้า
+    แถวฝั่งชำระหนี้ (ส่วนที่เหลือที่แฟคตอริ่งจ่ายคืนตอนครบกำหนด, ค่าโอนสิทธิส่งคืน) และแถวที่ไม่ใช่แฟคตอริ่ง -> rejected
+    แถวรวมรายวันที่มีทั้งขายและชำระหนี้วันเดียวกัน -> เอาเฉพาะใบที่ขายวันนั้น"""
+    advances = SalesPayment.objects.filter(factoring_role='ADVANCE')
+    keys, rejected = set(), []
     for t in txns:
-        if t.charge_parent_id:
-            t = t.charge_parent
-        if t.source_type != 'FACTORING':
+        row = t.charge_parent if t.charge_parent_id else t
+        if row.source_type != 'FACTORING':
+            rejected.append((t, "ไม่ใช่รายการแฟคตอริ่ง"))
             continue
-        if t.factoring_payment_id:
-            rows = fx.filter(pk=t.factoring_payment_id)
-        elif t.factoring_charge:
-            cond = {'FEE': {'factoring_fee__gt': 0}, 'INTEREST': {'factoring_interest__gt': 0},
-                    'REFUND': {'factoring_interest__lt': 0}}[t.factoring_charge]
-            rows = fx.filter(bank_account_id=t.bank_account_id, payment_date=t.txn_date, **cond)
-        elif t.is_factoring_transfer:
-            rows = fx.filter(bank_account__account_type='FACTORING', bank_account__linked_account_id=t.bank_account_id,
-                             payment_date=t.txn_date).exclude(factoring_net=0)
+        if row.factoring_payment_id:
+            role = row.factoring_payment.factoring_role
+            if role == 'REMAINDER':
+                rejected.append((t, "ส่วนที่เหลือที่แฟคตอริ่งจ่ายคืนตอนครบกำหนด (ไม่ใช่รายการขาย)"))
+                continue
+            if role != 'ADVANCE':
+                rejected.append((t, "รับเงินปกติผ่านบัญชีแฟคตอริ่ง (ไม่ได้ขายแฟคตอริ่ง)"))
+                continue
+            rows = advances.filter(pk=row.factoring_payment_id)
+        elif row.factoring_charge == 'REFUND':
+            rejected.append((t, "ค่าโอนสิทธิส่งคืนตอนชำระหนี้ (ไม่ใช่รายการขาย)"))
+            continue
+        elif row.factoring_charge:
+            cond = {'factoring_fee__gt': 0} if row.factoring_charge == 'FEE' else {'factoring_interest__gt': 0}
+            rows = advances.filter(bank_account_id=row.bank_account_id, payment_date=row.txn_date, **cond)
+        elif row.is_factoring_transfer:
+            rows = advances.filter(bank_account__account_type='FACTORING',
+                                   bank_account__linked_account_id=row.bank_account_id,
+                                   payment_date=row.txn_date).exclude(factoring_net=0)
         else:
+            rows = advances.none()
+        found = set(rows.values_list('order_id', 'receipt_id'))
+        if not found:
+            rejected.append((t, "รายการชำระหนี้/ดอกเบี้ยตอนครบกำหนด ไม่มีการขายแฟคตอริ่งวันนั้น"))
             continue
-        keys.update(rows.values_list('order_id', 'receipt_id'))
-    return keys
+        keys |= found
+    return keys, rejected
 
 
 def factoring_sale_rows(keys):
