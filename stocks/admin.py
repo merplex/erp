@@ -18,7 +18,7 @@ from .models import (
     SalesReport,  # 👈 เพิ่มตัวที่ทำพังเมื่อกี้เข้าไปแล้วครับ!
     PurchaseReport,
 )
-from .models import DocumentLock, round_money, _delivery_local_date
+from .models import DocumentLock, round_money, _delivery_local_date, _as_date
 from types import SimpleNamespace
 # 1. เปลี่ยนชื่อที่ปรากฏบนหัวเอกสาร (Header สีน้ำเงิน)
 admin.site.site_header = "Meebun ERP"
@@ -8423,7 +8423,7 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
     list_before_template = 'admin/stocks/banktransaction/summary.html'
     # ใหม่ -> เก่า ลำดับเดียวกับที่คิดยอดคงเหลือ (วันที่ -> เลขอ้างอิง -> เลขแถว) อ่านจากล่างขึ้นบนได้ต่อกันทุกบรรทัด
     ordering = ('-txn_date', '-reference', '-id')
-    actions = ['assign_bank_account', 'export_to_excel']
+    actions = ['assign_bank_account', 'cancel_factoring_sale', 'export_to_excel']
     source_fields = ('source_type', 'get_source_link', 'bank_account', 'txn_date', 'amount', 'reference', 'party',
                      'description')
 
@@ -8559,6 +8559,44 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
                                      for m, r, u, t in summary['months']]
                 response.context_data['factoring_receivable'] = summary
         return response
+
+    @admin.action(description="↩️ ยกเลิกรายการขายแฟคตอริ่ง")
+    def cancel_factoring_sale(self, request, queryset):
+        """แถวแฟคตอริ่งที่เลือก (เบิก/ส่วนที่เหลือ/รับโอนรายวัน/ค่าธรรมเนียม/ดอกเบี้ย) -> ยกเลิกการขายทั้งรายการที่อยู่เบื้องหลัง
+        หน้ายืนยันแสดงทุกการขายที่จะยกเลิกก่อน (รับโอนรายวัน 1 แถว อาจรวมหลายใบ)"""
+        keys = factoring_sales_of_txns(queryset.select_related('charge_parent'))
+        if not keys:
+            self.message_user(request, "รายการที่เลือกไม่ใช่รายการขายแฟคตอริ่ง (เลือกแถวเบิกล่วงหน้า / ส่วนที่เหลือ / "
+                                       "รับโอนจากแฟคตอริ่ง / ค่าธรรมเนียม / ดอกเบี้ยแฟคตอริ่ง)", messages.WARNING)
+            return None
+        if 'apply' in request.POST:
+            count = cancel_factoring_sales(keys)
+            self.message_user(request, f"ยกเลิกการขายแฟคตอริ่ง {count} รายการแล้ว — ลบเงินเบิก ส่วนที่เหลือ "
+                                       f"ค่าธรรมเนียม ดอกเบี้ย และยอดรับโอนที่เกี่ยวข้อง", messages.SUCCESS)
+            return None
+        today = timezone.localdate()
+        sales = {}
+        for p in (factoring_sale_rows(keys).select_related('order__customer', 'receipt', 'bank_account')
+                  .order_by('order__so_number', 'receipt__receipt_number', 'id')):
+            s = sales.setdefault((p.order_id, p.receipt_id), {
+                'so': p.order.so_number, 'iv': p.receipt.receipt_number if p.receipt_id else '',
+                'customer': p.order.customer.company_name if p.order.customer_id else '',
+                'account': p.bank_account.name if p.bank_account_id else '',
+                'advance': None, 'remainder': None, 'fee': Decimal(0), 'interest': Decimal(0)})
+            s['advance' if p.factoring_role == 'ADVANCE' else 'remainder'] = p
+            s['fee'] += p.factoring_fee or 0
+            s['interest'] += p.factoring_interest or 0
+        rows = list(sales.values())
+        for s in rows:
+            r = s['remainder']
+            s['settled'] = r is not None and _as_date(r.payment_date) <= today
+        return TemplateResponse(request, 'admin/stocks/banktransaction/cancel_factoring.html', {
+            **self.admin_site.each_context(request),
+            'title': "ยกเลิกรายการขายแฟคตอริ่ง", 'opts': self.model._meta, 'rows': rows,
+            'any_settled': any(s['settled'] for s in rows),
+            'selected_ids': list(queryset.values_list('pk', flat=True)),
+            'action_name': 'cancel_factoring_sale', 'action_checkbox_name': helpers.ACTION_CHECKBOX_NAME,
+        })
 
     @admin.action(description="🏦 ระบุ/ย้ายสมุดบัญชี")
     def assign_bank_account(self, request, queryset):

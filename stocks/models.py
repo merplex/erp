@@ -4419,6 +4419,88 @@ def apply_factoring_wht(account, target_day):
     return total, len(pending)
 
 
+def _factoring_day_wht_base(account, day):
+    """ภาษีหัก ณ ที่จ่ายของเอกสารรับซื้อหนี้วันนั้น ตามสูตรเดียวกับ factoring_wht_pending"""
+    g = (SalesPayment.objects.filter(bank_account=account, factoring_role='ADVANCE', payment_date=day)
+         .aggregate(fee=Sum('factoring_fee'), interest=Sum('factoring_interest')))
+    charges = round_money((g['fee'] or 0) + (g['interest'] or 0))
+    return round_money(charges * (account.factoring_wht_percent or Decimal(0)) / 100)
+
+
+def factoring_sales_of_txns(txns):
+    """รายการเดินบัญชี (M2) ที่เลือก -> การขายแฟคตอริ่งที่อยู่เบื้องหลัง {(order_id, receipt_id)}
+    receipt_id=None = ขายทั้ง SO / แถวที่ไม่เกี่ยวกับการขายแฟคตอริ่งไม่นับ
+    - แถวเบิกล่วงหน้า/ส่วนที่เหลือ (ราย IV ในสมุดแฟคตอริ่ง) -> การขายของแถวนั้น
+    - รับโอนจากแฟคตอริ่ง (รวมวันละรายการในบัญชีที่ผูก) -> ทุกการขายที่โอนเข้าวันนั้น
+    - ค่าธรรมเนียม / ดอกเบี้ย / ค่าโอนสิทธิส่งคืน (รวมวันละรายการ) -> ทุกการขายที่มียอดนั้นวันนั้น
+    - ค่าธรรมเนียมโอน/ค่าอื่นๆ ที่กรอกในรายการ -> ตามแถวแม่"""
+    fx = SalesPayment.objects.exclude(factoring_role='')
+    keys = set()
+    for t in txns:
+        if t.charge_parent_id:
+            t = t.charge_parent
+        if t.source_type != 'FACTORING':
+            continue
+        if t.factoring_payment_id:
+            rows = fx.filter(pk=t.factoring_payment_id)
+        elif t.factoring_charge:
+            cond = {'FEE': {'factoring_fee__gt': 0}, 'INTEREST': {'factoring_interest__gt': 0},
+                    'REFUND': {'factoring_interest__lt': 0}}[t.factoring_charge]
+            rows = fx.filter(bank_account_id=t.bank_account_id, payment_date=t.txn_date, **cond)
+        elif t.is_factoring_transfer:
+            rows = fx.filter(bank_account__account_type='FACTORING', bank_account__linked_account_id=t.bank_account_id,
+                             payment_date=t.txn_date).exclude(factoring_net=0)
+        else:
+            continue
+        keys.update(rows.values_list('order_id', 'receipt_id'))
+    return keys
+
+
+def factoring_sale_rows(keys):
+    """แถวรับเงินแฟคตอริ่ง (เบิก + ส่วนที่เหลือ) ของการขายที่ระบุ"""
+    q = models.Q(pk__in=[])
+    for order_id, receipt_id in keys:
+        q |= models.Q(order_id=order_id, receipt_id=receipt_id)
+    return SalesPayment.objects.exclude(factoring_role='').filter(q)
+
+
+def cancel_factoring_sales(keys):
+    """ยกเลิกการขายแฟคตอริ่ง = ลบแถวเบิกล่วงหน้า + ส่วนที่เหลือ — signal ของ SalesPayment จัดการต่อเอง:
+    สถานะ SO, รายการในสมุดแฟคตอริ่ง, รับโอนรายวันในบัญชีที่ผูก (+ ค่าธรรมเนียมโอน/ค่าอื่นๆ ที่กรอกไว้ ถ้าวันนั้นไม่เหลือยอด),
+    ค่าธรรมเนียม (คิดขั้นต่ำของ Batch ใหม่) / ดอกเบี้ย, หัก DC-Rebate ของเดือน
+    ภาษีหัก ณ ที่จ่ายที่กรอก/เคลียร์ไว้ในเอกสารรับซื้อหนี้: เอกสารที่ไม่เหลือการขาย -> ลบทิ้ง,
+    ภาษีส่วนที่ยกเลิกที่เคยบวกเข้าเอกสารอื่นแล้ว -> หักออกจากเอกสารนั้น — คืน จำนวนการขายที่ยกเลิก"""
+    from django.db import transaction
+    with transaction.atomic():
+        rows = list(factoring_sale_rows(keys).select_related('bank_account').order_by('id'))
+        if not rows:
+            return 0
+        docs = {(p.bank_account, _as_date(p.payment_date)) for p in rows
+                if p.factoring_role == 'ADVANCE' and p.bank_account_id}
+        before = {(a.pk, day): _factoring_day_wht_base(a, day) for a, day in docs}
+        cancelled = {(p.order_id, p.receipt_id) for p in rows}
+        for p in rows:
+            p.delete()
+        for account, day in docs:
+            adj = FactoringDocAdjustment.objects.filter(bank_account=account, doc_date=day).first()
+            if adj is None:
+                continue
+            still = SalesPayment.objects.filter(bank_account=account, factoring_role='ADVANCE',
+                                                payment_date=day).exists()
+            removed = before[(account.pk, day)] - (_factoring_day_wht_base(account, day) if still else Decimal(0))
+            target = adj.wht_cleared_by
+            if target is not None and target.pk != adj.pk and removed > 0:
+                target.wht_amount = max((target.wht_amount or Decimal(0)) - removed, Decimal(0))
+                target.save(update_fields=['wht_amount'])
+            if not still:
+                adj.delete()  # เอกสารที่เคลียร์เข้าเอกสารนี้ -> กลับเป็นภาษีค้าง (SET_NULL)
+            elif target is not None and target.pk == adj.pk and removed > 0 and adj.wht_amount:
+                adj.wht_amount = max(adj.wht_amount - removed, Decimal(0))
+                adj.save(update_fields=['wht_amount'])
+        rebuild_factoring_transfers()
+    return len(cancelled)
+
+
 def factoring_wht_by_day():
     """{(บัญชีที่ผูก, วันเงินเบิก): ภาษีหัก ณ ที่จ่ายที่แฟคตอริ่งคืน} ทุกบัญชีแฟคตอริ่ง"""
     accounts = {a.pk: a for a in BankAccount.objects.filter(account_type='FACTORING', linked_account__isnull=False)}

@@ -1,0 +1,49 @@
+{% extends "admin/base_site.html" %}
+{% load l10n %}
+{% block content %}
+<div style="padding:20px;max-width:1100px;">
+    <h2>{{ title }}</h2>
+    <p>การขายแฟคตอริ่งด้านล่างจะถูกยกเลิกทั้งรายการ: ลบเงินเบิกล่วงหน้า + ส่วนที่เหลือ แล้วระบบลบ/คำนวณใหม่ให้เอง
+       — ค่าธรรมเนียม ดอกเบี้ย ค่าโอนสิทธิส่งคืน ยอดรับโอนเข้าบัญชีที่ผูก (รวมค่าธรรมเนียมโอน/ค่าอื่นๆ ที่กรอกไว้ ถ้าวันนั้นไม่เหลือยอด)
+       ภาษีหัก ณ ที่จ่ายในเอกสารรับซื้อหนี้ และสถานะใบสั่งขายกลับเป็นค้างรับ</p>
+    {% if any_settled %}
+    <div style="background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:10px 14px;border-radius:6px;margin:10px 0;">
+        ⚠️ มีรายการที่ถึงวันแฟคตอริ่งโอนส่วนที่เหลือแล้ว (แถบสีเหลือง) — ยกเลิกแล้วยอดรับเงินส่วนนั้นจะหายไปด้วย
+        ถ้าลูกค้าจ่ายจริงแล้วต้องบันทึกรับเงินใหม่เอง
+    </div>
+    {% endif %}
+    <table style="width:100%;border-collapse:collapse;margin:12px 0;">
+        <thead><tr style="border-bottom:2px solid #dee2e6;">
+            <th style="padding:6px;text-align:left;">SO</th>
+            <th style="padding:6px;text-align:left;">IV</th>
+            <th style="padding:6px;text-align:left;">ลูกค้า</th>
+            <th style="padding:6px;text-align:left;">บัญชีแฟคตอริ่ง</th>
+            <th style="padding:6px;text-align:right;">เบิกล่วงหน้า</th>
+            <th style="padding:6px;text-align:right;">ส่วนที่เหลือ</th>
+            <th style="padding:6px;text-align:right;">ค่าธรรมเนียม</th>
+            <th style="padding:6px;text-align:right;">ดอกเบี้ย</th>
+        </tr></thead>
+        <tbody>
+        {% for s in rows %}
+            <tr style="border-bottom:1px solid #eee;{% if s.settled %}background:#fef9c3;{% endif %}">
+                <td style="padding:6px;">{{ s.so }}</td>
+                <td style="padding:6px;">{{ s.iv|default:"(ทั้งใบสั่งขาย)" }}</td>
+                <td style="padding:6px;">{{ s.customer }}</td>
+                <td style="padding:6px;">{{ s.account }}</td>
+                <td style="padding:6px;text-align:right;">{% if s.advance %}{{ s.advance.amount|floatformat:"2g" }}<br><small style="color:#666;">{{ s.advance.payment_date|date:"d/m/Y" }}</small>{% else %}-{% endif %}</td>
+                <td style="padding:6px;text-align:right;">{% if s.remainder %}{{ s.remainder.amount|floatformat:"2g" }}<br><small style="color:#666;">{{ s.remainder.payment_date|date:"d/m/Y" }}</small>{% else %}-{% endif %}</td>
+                <td style="padding:6px;text-align:right;">{{ s.fee|floatformat:"2g" }}</td>
+                <td style="padding:6px;text-align:right;">{{ s.interest|floatformat:"2g" }}</td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    <form method="post">{% csrf_token %}
+        {% for pk in selected_ids %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ pk|unlocalize }}">{% endfor %}
+        <input type="hidden" name="action" value="{{ action_name }}">
+        <input type="hidden" name="apply" value="1">
+        <button type="submit" style="background:#dc2626;color:#fff;border:none;padding:10px 20px;border-radius:4px;cursor:pointer;">↩️ ยืนยันยกเลิก {{ rows|length }} รายการ</button>
+        <a href="#" onclick="window.history.back();" style="margin-left:10px;color:#666;">กลับ</a>
+    </form>
+</div>
+{% endblock %}
