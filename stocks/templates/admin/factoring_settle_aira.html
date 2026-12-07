@@ -27,6 +27,8 @@
     tr.grand td { border-top: 1px dotted #555; border-bottom: 1px dotted #555; font-weight: bold; }
     .transfer { padding: 4px 5px 6px 5px; }
     .deduct { color: #92400e; font-size: 11px; }
+    .deduct a.drill { color: #1d4ed8; font-weight: bold; text-decoration: underline; }
+    @media print { .deduct a.drill { color: inherit; font-weight: normal; text-decoration: none; } }
     h3 { margin: 18px 0 4px 0; font-size: 13px; }
     table.reserve th { border-top: 1px dotted #555; border-bottom: 1px dotted #555; padding: 4px 5px; font-size: 11.5px; text-align: right; }
     table.reserve th:first-child { text-align: left; }
@@ -47,16 +49,7 @@
 </div>
 <div class="page">
     <div class="head">
-        <div class="issuer">
-            <b>บริษัท ไอร่า แฟคตอริ่ง จำกัด (มหาชน)</b><br>
-            188 อาคารสปริง ทาวเวอร์ ชั้น 12A ยูนิตที่ 6-10 ถนนพญาไท แขวงทุ่งพญาไท<br>
-            เขตราชเทวี กรุงเทพมหานคร 10400 โทรศัพท์(02) 657-6222 โทรสาร (02) 657-6244<br>
-            ทะเบียนการค้าเลขที่ 0107547000141
-        </div>
-        <div class="to">
-            เรียน {{ company_name }}<br>
-            {{ company_address|linebreaksbr }}
-        </div>
+        {% include "admin/factoring_head_aira.html" %}
         <div class="doc">
             <b>ใบแจ้งรายละเอียดการชำระหนี้</b><br>
             Date : {{ doc.date|date:"d/m/Y" }}
@@ -98,7 +91,7 @@
             {% if b.deductions %}
             <tr><td></td><td colspan="10" class="deduct">
                 ลูกค้าหักจากยอดชำระ {{ b.deducted|floatformat:"2g" }} :
-                {% for d in b.deductions %}{{ d.description }}{% if not forloop.last %} · {% endif %}{% endfor %}
+                {% for d in b.deductions %}{% if d.html %}{{ d.html }}{% else %}{{ d.description }}{% endif %}{% if not forloop.last %} · {% endif %}{% endfor %}
             </td></tr>
             {% endif %}
             <tr class="sub">

@@ -4846,7 +4846,11 @@ def factoring_settlement(account, day):
     for t in deductions:
         g = groups.get(t.factoring_payment.order.customer_id or 0)
         if g is not None:
-            g.setdefault('deductions', []).append({'amount': -t.amount, 'description': t.description})
+            g.setdefault('deductions', []).append({
+                'amount': -t.amount, 'description': t.description,
+                # ก้อนรวม DC/Rebate: วันที่รายการอยู่ในรอบเดือนที่หัก (วันลูกค้าจ่ายในเดือนนั้น) -> กดดูราย IV ได้
+                'customer_id': t.factoring_payment.order.customer_id,
+                'month': _as_date(t.txn_date).replace(day=1) if t.reference == FACTORING_DEDUCTION_REF else None})
     batches = []
     for g in sorted(groups.values(), key=lambda g: g['customer'].company_name if g['customer'] else ''):
         g['rows'].sort(key=lambda r: r['ref'])
@@ -4867,6 +4871,40 @@ def factoring_settlement(account, day):
     total['reserve'] = total['paid'] - total['advance'] + total['refund'] - total['extra'] + total['other']
     return {'date': _as_date(day), 'batches': batches, 'total': total, 'count': len(remainders),
             'customers': [g['customer'].company_name for g in batches if g['customer']]}
+
+
+def factoring_deduction_kind_totals(customer_id, month):
+    """{'DC': ยอดหัก, 'REBATE': ยอดหัก} ของลูกค้าในรอบเดือน (ตัวเลขเดียวกับที่ resync_factoring_month ใส่ในคำอธิบาย)"""
+    totals = {k: -(v or 0) for k, v in SalesPayment.objects.filter(
+        order__customer_id=customer_id, deduct_month=month).exclude(deduction_kind='')
+        .values_list('deduction_kind').order_by().annotate(t=Sum('amount'))}
+    return {k: v for k, v in totals.items() if v}
+
+
+def factoring_deduction_detail(customer_id, month, kind):
+    """ที่มาของยอดหัก DC/Rebate ของลูกค้าในรอบเดือน: 1 บรรทัดต่อใบ IV (รวมทุกรายการส่งของในใบ)"""
+    payments = list(SalesPayment.objects.filter(order__customer_id=customer_id, deduct_month=month, deduction_kind=kind)
+                    .select_related('order', 'deduction_log').order_by('id'))
+    logs = [p.deduction_log for p in payments if p.deduction_log_id]
+    receipt_of = _delivery_receipts(logs) if logs else {}
+    receipts = SalesReceipt.objects.in_bulk({rid for rid in receipt_of.values() if rid})
+    rows = {}
+    for p in payments:
+        receipt = receipts.get(receipt_of.get(p.deduction_log_id)) if p.deduction_log_id else None
+        key = ('IV', receipt.pk) if receipt else ('SO', p.order_id)
+        row = rows.setdefault(key, {
+            'receipt': receipt, 'order': p.order, 'ref': receipt.receipt_number if receipt else p.order.so_number,
+            'date': receipt.shipped_date if receipt else (
+                _delivery_local_date(p.deduction_log.shipped_date) if p.deduction_log_id else _as_date(p.payment_date)),
+            'doc_total': receipt.grand_total if receipt else None, 'base': Decimal(0), 'amount': Decimal(0), 'lines': 0})
+        row['amount'] += -p.amount
+        row['lines'] += 1
+        if p.deduction_log_id:
+            row['base'] += p.deduction_log.shipment_value or 0
+    rows = sorted(rows.values(), key=lambda r: (r['date'], r['ref']))
+    return {'rows': rows, 'total': sum((r['amount'] for r in rows), Decimal(0)),
+            'base': sum((r['base'] for r in rows), Decimal(0)),
+            'doc_total': sum((r['doc_total'] or 0 for r in rows), Decimal(0))}
 
 
 def factoring_settlement_days(account):

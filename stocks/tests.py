@@ -575,6 +575,20 @@ class BankTxnChargeTests(TestCase):
         self.assertContains(resp, 'Rebate 50.00')
         self.assertContains(resp, f'{rem.amount:,.2f}')
         self.assertEqual(resp.context['total'], txn.amount)
+        # ใบแจ้งรายละเอียดการชำระหนี้: ตัวเลข Rebate กดดูรายการที่มาของยอด (พิมพ์ได้)
+        settle = self.client.get(f'/admin/stocks/bankaccount/{fx.pk}/factoring-settle/{rem.payment_date.isoformat()}/')
+        month = rem.factoring_customer_paid_date.replace(day=1)
+        link = (f'/admin/stocks/bankaccount/{fx.pk}/factoring-deduct/{self.customer.pk}/{month.isoformat()}/REBATE/'
+                f'?day={rem.payment_date.isoformat()}')
+        self.assertContains(settle, f'Rebate <a class="drill" href="{link}">50.00</a>', html=False)
+        drill = self.client.get(link)
+        self.assertContains(drill, 'รายละเอียดหัก Rebate')
+        self.assertContains(drill, self.so.so_number)
+        self.assertContains(drill, 'พิมพ์')
+        self.assertEqual(drill.context['detail']['total'], self.D('50'))
+        self.assertEqual(self.client.get(link.replace('REBATE/', 'XX/')).status_code, 404)
+        self.assertEqual(self.client.get(link.replace(month.isoformat(), 'bad')).status_code, 404)
+        self.assertEqual(self.client.get(link.replace('?day=', '?day=x')).status_code, 404)
         # ปรับยอด -20 (ลูกค้าหักจริงน้อยกว่า) -> ยอดหักรวม 30, คำอธิบายต่อท้าย "ปรับยอด Rebate -20.00"
         from .models import set_deduction_adjustment
         month = rem.factoring_customer_paid_date.replace(day=1)
@@ -708,7 +722,14 @@ class ShipmentAccountingReceivePaymentTests(TestCase):
         rows = SalesPayment.objects.filter(deduction_kind='DC').order_by('id')
         self.assertEqual([(r.amount, r.deduct_month, r.bank_account_id) for r in rows],
                          [(self.D('-10.56'), datetime.date(2026, 11, 1), self.bank.pk)] * 2)
-        txns = BankTransaction.objects.filter(sales_payment__in=rows)
+        # ที่มาของยอดหัก DC รอบเดือน (กดจากใบแจ้งชำระหนี้แฟคตอริ่ง) = รายการ IV ของรายการส่งของ
+        from .models import factoring_deduction_detail
+        detail = factoring_deduction_detail(self.so.customer_id, datetime.date(2026, 11, 1), 'DC')
+        self.assertEqual(detail['total'], self.D('21.12'))
+        ivs = set(SalesReceipt.objects.filter(sales_order=self.so, is_cancelled=False).values_list('receipt_number', flat=True))
+        self.assertTrue(ivs)
+        self.assertEqual({r['ref'] for r in detail['rows']} - ivs, set())
+        txns =BankTransaction.objects.filter(sales_payment__in=rows)
         self.assertEqual(sorted((t.amount, t.source_type, t.reference) for t in txns),
                          [(self.D('-10.56'), 'DC_REBATE', self.so.so_number)] * 2)
         # ย้ายเดือน: แถวเดิม (ไม่สร้างซ้ำ) สมุดบัญชีตามไป

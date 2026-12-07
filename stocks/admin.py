@@ -8393,6 +8393,8 @@ class BankAccountAdmin(UnfoldModelAdmin):
                  name='stocks_bankaccount_factoring_doc'),
             path('<int:object_id>/factoring-settle/<str:day>/',
                  self.admin_site.admin_view(self.factoring_settle_view), name='stocks_bankaccount_factoring_settle'),
+            path('<int:object_id>/factoring-deduct/<int:customer_id>/<str:month>/<str:kind>/',
+                 self.admin_site.admin_view(self.factoring_deduct_view), name='stocks_bankaccount_factoring_deduct'),
         ] + super().get_urls()
 
     def _factoring_account(self, request, object_id):
@@ -8435,6 +8437,9 @@ class BankAccountAdmin(UnfoldModelAdmin):
         doc = factoring_settlement(account, day)
         if doc is None:
             raise Http404("ไม่มีเอกสารวันนี้")
+        for b in doc['batches']:
+            for d in b.get('deductions', []):
+                d['html'] = self._deduction_links(account, day, d)
         from django.conf import settings
         form = (account.factoring_doc_form or 'AIRA').lower()
         return TemplateResponse(
@@ -8442,6 +8447,52 @@ class BankAccountAdmin(UnfoldModelAdmin):
                 'account': account, 'linked': account.linked_account, 'doc': doc,
                 'company_name': settings.COMPANY_NAME, 'company_address': settings.COMPANY_ADDRESS,
                 'title': f"ใบแจ้งรายละเอียดการชำระหนี้ {account.name} {day:%d/%m/%Y}",
+            })
+
+    DEDUCT_KIND_LABELS = {'DC': 'DC', 'REBATE': 'Rebate'}
+
+    def _deduction_links(self, account, day, d):
+        """คำอธิบายก้อนหัก DC/Rebate: ตัวเลข "DC x" / "Rebate y" กดดูราย IV ที่เป็นที่มาของยอด"""
+        from django.utils.html import escape
+        from django.utils.safestring import mark_safe
+        text = str(escape(d['description']))
+        if not d.get('month') or not d.get('customer_id'):
+            return mark_safe(text)
+        for kind, amount in factoring_deduction_kind_totals(d['customer_id'], d['month']).items():
+            token = f"{self.DEDUCT_KIND_LABELS[kind]} {amount:,.2f}"
+            if token not in text:
+                continue
+            url = reverse('admin:stocks_bankaccount_factoring_deduct',
+                          args=[account.pk, d['customer_id'], d['month'].isoformat(), kind]) + f'?day={day.isoformat()}'
+            label, number = token.split(' ', 1)
+            text = text.replace(token, f'{label} <a class="drill" href="{url}">{number}</a>', 1)
+        return mark_safe(text)
+
+    def factoring_deduct_view(self, request, object_id, customer_id, month, kind):
+        """ที่มาของยอดหัก DC/Rebate (ก้อนรวมในใบแจ้งรายละเอียดการชำระหนี้): รายการ IV ของรอบเดือน — พิมพ์ได้"""
+        from django.http import Http404
+        account = self._factoring_account(request, object_id)
+        if kind not in self.DEDUCT_KIND_LABELS:
+            raise Http404("ประเภทไม่ถูกต้อง")
+        try:
+            month = datetime.date.fromisoformat(month).replace(day=1)
+            day = datetime.date.fromisoformat(request.GET['day']) if request.GET.get('day') else None
+        except ValueError:
+            raise Http404("วันที่ไม่ถูกต้อง")
+        customer = Customer.objects.filter(pk=customer_id).first()
+        if customer is None:
+            raise Http404("ไม่พบลูกค้า")
+        detail = factoring_deduction_detail(customer_id, month, kind)
+        from django.conf import settings
+        form = (account.factoring_doc_form or 'AIRA').lower()
+        label = self.DEDUCT_KIND_LABELS[kind]
+        return TemplateResponse(
+            request, [f'admin/factoring_deduct_{form}.html', 'admin/factoring_deduct_aira.html'], {
+                'account': account, 'customer': customer, 'month': month, 'kind_label': label, 'detail': detail,
+                'day': day, 'company_name': settings.COMPANY_NAME, 'company_address': settings.COMPANY_ADDRESS,
+                'back_url': reverse('admin:stocks_bankaccount_factoring_settle', args=[account.pk, day.isoformat()])
+                            if day else reverse('admin:stocks_bankaccount_factoring_docs', args=[account.pk]),
+                'title': f"รายละเอียดหัก {label} {customer.company_name} รอบ {month:%m/%Y}",
             })
 
     def factoring_doc_view(self, request, object_id, day):
