@@ -613,6 +613,24 @@ class ShipmentAccountingReceivePaymentTests(TestCase):
         SalesReceipt.objects.filter(pk=self.receipt.pk).update(grand_total=Decimal('1000'))
         self.url = '/admin/stocks/shipmentaccounting/'
 
+    def test_search_minus_excludes_own_iv_only(self):
+        from django.utils import timezone
+        from .models import Product, SalesDeliveryLog
+        other_day = SalesDeliveryLog.objects.create(
+            sales_order=self.so, product=Product.objects.create(name='Y', sale_price=0), quantity_shipped=1,
+            shipped_date=timezone.make_aware(datetime.datetime(2026, 9, 22, 10, 0)))
+        iv = self.receipt.receipt_number
+        resp = self.client.get(self.url, {'q': f'-{iv}'})
+        self.assertEqual(resp.status_code, 200)
+        shown = {o.pk for o in resp.context['cl'].result_list}
+        # แถวของ IV นั้นหลุด แต่วันส่งอื่นของ SO เดียวกัน (IV คนละใบ) ยังอยู่
+        self.assertEqual(shown, {other_day.pk})
+        # ผสมกับคำค้นปกติ + select all (select_across) ใช้ชุดเดียวกัน
+        resp = self.client.get(self.url, {'q': f'{self.so.so_number} -{iv}'})
+        self.assertEqual({o.pk for o in resp.context['cl'].result_list}, {other_day.pk})
+        for q in ('-', '- -', '-zzz-not-found'):
+            self.assertEqual(self.client.get(self.url, {'q': q}).status_code, 200)
+
     def test_confirm_page_lists_iv_once(self):
         resp = self.client.post(self.url, {'action': 'receive_payment',
                                            '_selected_action': [l.pk for l in self.logs]})

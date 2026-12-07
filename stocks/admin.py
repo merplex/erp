@@ -6681,6 +6681,7 @@ class ShipmentAccountingAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModel
     
     search_fields = ('sales_order__receipts__receipt_number', 'sales_order__so_number', 'product__name',
                      'product__barcodes__code')
+    search_help_text = "ค้นหลายคำใช้ | ยกเว้นใส่ - หน้าคำ เช่น -IV-202610-0076"
     ordering = ('-shipped_date', 'sales_order__so_number')
 
     def get_queryset(self, request):
@@ -6705,12 +6706,22 @@ class ShipmentAccountingAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModel
         # (flag ล็อคการแก้ SO / รายการรับเงินใน A4 ถ้าติ๊กเองตอนรับบางส่วน จะแก้รายการรับเงินต่อไม่ได้)
         return bool(obj.is_revenue_confirmed or getattr(obj, 'has_received', False))
 
-    # --- ให้การค้นหา ใช้ รูปแบบ และ หรือ ได้ ---
+    # --- ให้การค้นหา ใช้ รูปแบบ และ หรือ ได้ + คำขึ้นต้นด้วย - = ยกเว้น ---
+    # ยกเว้นผ่านช่องค้นหา (เช่น -IV-202610-0076) แล้ว "Select all" ได้ทุกหน้า — เอาติ๊กออกทีละแถวจะยกเลิกการเลือกทุกหน้า
+    # ยกเว้นตามเลข IV ของแถวเอง (iv_number) ไม่ใช่ทุก IV ของ SO — วันส่งอื่นของ SO เดียวกันไม่หลุดไปด้วย
     def get_search_results(self, request, queryset, search_term):
+        terms = search_term.split()
+        excludes = [t[1:] for t in terms if t.startswith('-') and len(t) > 1]
+        if excludes:
+            rest = ' '.join(t for t in terms if not (t.startswith('-') and len(t) > 1))
+            queryset, may_dup = self.get_search_results(request, queryset, rest) if rest else (queryset, False)
+            for ex in excludes:
+                queryset = queryset.exclude(Q(iv_number__icontains=ex) | Q(sales_order__so_number__icontains=ex)
+                                            | Q(product__name__icontains=ex))
+            return queryset, may_dup
         # ถ้าคนหาใช้เครื่องหมาย | ให้แยกคำแล้วใช้ Logic OR
         if '|' in search_term:
             import operator
-            from django.db.models import Q
             from functools import reduce
 
             parts = [p.strip() for p in search_term.split('|') if p.strip()]
@@ -6721,10 +6732,10 @@ class ShipmentAccountingAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModel
                 for field in self.search_fields:
                     q_part |= Q(**{f"{field}__icontains": part})
                 q_objects.append(q_part)
-            
+
             queryset = queryset.filter(reduce(operator.or_, q_objects)).distinct()
             return queryset, False
-        
+
         # ถ้าไม่มี | ก็ให้ทำงานแบบปกติ (AND)
         return super().get_search_results(request, queryset, search_term)
 
