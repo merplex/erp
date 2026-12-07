@@ -1,0 +1,27 @@
+{# ตารางเต็มหน้า: table.nw-table = ไม่ตัดบรรทัด (td.wrap ตัดได้) + ชื่อบริษัทยาว (admin/_party_cut.html) ตัดเหลือ 15 ตัวอักษร
+   เอาเมาส์วาง -> popup ชื่อเต็มเหนือเมาส์ — include ครั้งเดียวต่อหน้า #}
+<style>
+    table.nw-table th, table.nw-table td { white-space:nowrap; }
+    table.nw-table td.wrap, table.nw-table th.wrap { white-space:normal; }
+    .party-cut { cursor:default; border-bottom:1px dotted #94a3b8; }
+    #party-tip { position:fixed; z-index:1000; pointer-events:none; display:none; transform:translate(-50%, calc(-100% - 12px));
+        background:#1e293b; color:#fff; padding:6px 10px; border-radius:6px; font-size:13px; white-space:nowrap;
+        box-shadow:0 4px 12px rgba(0,0,0,.2); }
+</style>
+<div id="party-tip"></div>
+<script>
+(function () {
+    var tip = document.getElementById('party-tip');
+    document.addEventListener('mouseover', function (e) {
+        var el = e.target.closest && e.target.closest('.party-cut');
+        if (el) { tip.textContent = el.dataset.full; tip.style.display = 'block'; }
+    });
+    document.addEventListener('mouseout', function (e) {
+        var el = e.target.closest && e.target.closest('.party-cut');
+        if (el && !el.contains(e.relatedTarget)) tip.style.display = 'none';
+    });
+    document.addEventListener('mousemove', function (e) {
+        if (tip.style.display === 'block') { tip.style.left = e.clientX + 'px'; tip.style.top = e.clientY + 'px'; }
+    });
+})();
+</script>

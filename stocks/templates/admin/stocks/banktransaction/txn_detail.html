@@ -9,7 +9,7 @@
         background:#16a34a;color:#fff;border-radius:6px;padding:6px 18px;font-weight:600;
     }
 </style>
-<div style="padding:20px;max-width:1000px;">
+<div style="padding:20px;">
     <h2>🧾 {{ title }} ({{ rows|length }} รายการ)</h2>
     <p>{{ source }}</p>
     <p style="color:#555;">{{ txn.bank_account|default:"ยังไม่ระบุสมุดบัญชี" }} · {{ txn.txn_date|date:"d/m/Y" }}
@@ -55,7 +55,7 @@
         {% endif %}
     </form>
 
-    <table style="width:100%;border-collapse:collapse;margin:16px 0;">
+    <table class="nw-table" style="width:100%;border-collapse:collapse;margin:16px 0;">
         <thead><tr style="border-bottom:2px solid #dee2e6;">
             <th style="padding:8px;text-align:left;">วันที่</th>
             <th style="padding:8px;text-align:left;">ใบ IV / เอกสาร</th>
@@ -69,9 +69,9 @@
             <tr style="border-bottom:1px solid #eee;">
                 <td style="padding:8px;">{{ r.date|date:"d/m/Y" }}</td>
                 <td style="padding:8px;">{% if r.url %}<a href="{{ r.url }}" target="_blank" title="{{ r.doc }}">{{ r.receipts|default:r.doc|default:"-" }} ↗</a>{% else %}{{ r.receipts|default:r.doc|default:"-" }}{% endif %}</td>
-                <td style="padding:8px;">{{ r.party|default:"-" }}</td>
+                <td style="padding:8px;">{% include "admin/_party_cut.html" with name=r.party %}</td>
                 <td style="padding:8px;">{{ r.account|default:"-" }}</td>
-                <td style="padding:8px;">{{ r.note|default:"-" }}</td>
+                <td class="wrap" style="padding:8px;">{{ r.note|default:"-" }}</td>
                 <td style="padding:8px;text-align:right;{% if r.amount < 0 %}color:#dc2626;{% endif %}">{{ r.amount|floatformat:"2g" }}</td>
             </tr>
         {% empty %}
@@ -107,4 +107,5 @@
     select.addEventListener('change', function () { box.hidden = select.value === 'THB'; });
 })();
 </script>
+{% include "admin/_party_tip.html" %}
 {% endblock %}
