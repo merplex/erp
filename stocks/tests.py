@@ -1072,6 +1072,26 @@ class RebatePayoutDeductTests(TestCase):
         self.assertContains(resp, 'จ่ายแล้ว')
         self.assertContains(resp, 'ทั่วไป')
 
+    def test_pay_general_many_one_ledger_row_with_detail(self):
+        from .models import BankTransaction, RebatePayoutPayment
+        k1, k2 = self.payouts
+        self.assertContains(self.client.post('/admin/stocks/rebatepayout/', {
+            'action': 'pay_separately', '_selected_action': [k1.pk, k2.pk]}), 'value="50.00"')  # ค่าแรก = คงค้าง
+        self.assertEqual(self.pay(self.payouts, amounts={k1.pk: '45.5', k2.pk: '30'}).status_code, 302)
+        rows = BankTransaction.objects.filter(bank_account=self.bank, source_type='REBATE_PAYOUT')
+        self.assertEqual(rows.count(), 1)  # ยอดเดียวในรายการเดินบัญชี
+        txn = rows.get()
+        self.assertEqual(txn.amount, self.D('-75.5'))
+        self.assertTrue(txn.has_detail)
+        resp = self.client.get(f'/admin/stocks/banktransaction/{txn.pk}/detail/')
+        self.assertContains(resp, 'K1')
+        self.assertContains(resp, 'K2')
+        self.assertEqual((self.status(k1), self.status(k2)), ('PARTIAL', 'PAID'))
+        RebatePayoutPayment.objects.get(payout=k2).delete()
+        self.assertEqual(BankTransaction.objects.get(pk=txn.pk).amount, self.D('-45.5'))
+        RebatePayoutPayment.objects.get(payout=k1).delete()
+        self.assertFalse(BankTransaction.objects.filter(source_type='REBATE_PAYOUT').exists())
+
     def test_manual_deduct_appended_to_factoring_detail(self):
         from .models import BankTransaction, RebatePayout, factoring_settlement
         fx = self.sell_factoring()

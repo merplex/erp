@@ -2779,6 +2779,8 @@ class RebatePayoutPayment(models.Model):
                                         validators=[MinValueValidator(Decimal('0.0001'))], verbose_name="ExRate ตอนจ่าย",
                                         help_text="สกุลต่างประเทศ: บาทต่อ 1 หน่วยเงิน")
     ref = models.CharField(max_length=100, blank=True, verbose_name="เลขที่เอกสาร")
+    # ชำระทั่วไปหลายรายการพร้อมกัน (action A6) = 1 รายการเดินบัญชีต่อ (สมุดบัญชี, วันที่) — rebuild_payment_batch
+    batch_ref = models.CharField(max_length=32, blank=True, default='', db_index=True, editable=False)
 
     class Meta:
         ordering = ['id']
@@ -3771,6 +3773,11 @@ def rebuild_payment_batch(ref):
         po = p.purchase_order
         groups.setdefault((p.bank_account_id, _as_date(p.payment_date), 'PURCHASE_PAYMENT'), []).append(
             (-p.amount_thb, po.po_number or '', po.supplier.company_name if po.supplier_id else ''))
+    for i in (RebatePayoutPayment.objects.filter(batch_ref=ref, method='SEPARATE')
+              .select_related('payout__contract__customer', 'payout__purchase_contract__supplier', 'payout__customer')):
+        kind = 'PURCHASE_COMMISSION' if i.payout.purchase_contract_id else 'REBATE_PAYOUT'
+        groups.setdefault((i.bank_account_id, _as_date(i.paid_date), kind), []).append(
+            (-i.amount_thb, i.payout.display_name, i.payout.party_name))
     existing = {(t.bank_account_id, t.txn_date, t.source_type): t for t in BankTransaction.objects.filter(batch_ref=ref)}
     for key, rows in groups.items():
         account_id, day, kind = key
@@ -3780,7 +3787,8 @@ def rebuild_payment_batch(ref):
             'amount': sum((a for a, _, _ in rows), Decimal(0)),
             'reference': f"รวม {len(rows)} รายการ",
             'party': parties.pop() if len(parties) == 1 else f"{len(parties)} ราย",
-            'description': f"{'รับเงินรวม' if kind == 'SALES_PAYMENT' else 'จ่ายเงินรวม'}: {refs}"[:255],
+            'description': (f"{'รับเงินรวม' if kind == 'SALES_PAYMENT' else 'จ่ายตามสัญญารวม' if kind in ('REBATE_PAYOUT', 'PURCHASE_COMMISSION') else 'จ่ายเงินรวม'}"
+                            f": {refs}")[:255],
         }
         row = existing.pop(key, None)
         if row is None:
@@ -3907,8 +3915,13 @@ def _installment_defaults(sender, instance, **kwargs):
 
 def sync_rebate_installment_ledger(inst):
     key = _installment_deduct_key(inst)
+    if inst.batch_ref:  # อยู่ในชุดชำระทั่วไป: ยอดรวมของชุด (งวดที่ย้ายไปชำระตามกำหนด = ออกจากยอดรวม)
+        rebuild_payment_batch(inst.batch_ref)
     if key:  # หักจากเงินลูกค้า: รายการ Sale Contract สร้างใน resync_factoring_month (แฟคตอริ่ง/บัญชีหลัก)
         resync_factoring_month(*key)
+        return
+    if inst.batch_ref:
+        BankTransaction.objects.filter(rebate_installment=inst).delete()
         return
     payout = inst.payout
     period = payout.period_label
@@ -3949,6 +3962,8 @@ def _installment_post_delete(sender, instance, **kwargs):
     old = getattr(instance, '_old_deduct', None)
     if old:
         resync_factoring_month(*old)
+    if instance.batch_ref:
+        rebuild_payment_batch(instance.batch_ref)  # ลบงวด = ยอดรวมของชุดลดตาม (งวดสุดท้าย = ลบรายการรวม)
     payout = RebatePayout.objects.filter(pk=instance.payout_id).first()
     if payout:  # ลบทั้งใบ = งวด CASCADE ไปด้วย ไม่ต้องคำนวณสถานะ
         payout.refresh_status()

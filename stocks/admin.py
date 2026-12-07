@@ -7595,9 +7595,11 @@ class RebatePayoutAdmin(ExportToExcelMixin, UnfoldModelAdmin):
                 self.message_user(request, "ไม่มีใบที่ต้องจ่าย", messages.WARNING)
                 return None
             data = form.cleaned_data
+            # ชำระทั่วไปหลายรายการ = จ่ายก้อนเดียว: รายการเดินบัญชีรวม 1 แถว (กดยอดดูรายละเอียดราย สัญญา/รายการ)
+            batch_ref = uuid.uuid4().hex[:16] if method == 'SEPARATE' and len(todo) > 1 else ''
             with transaction.atomic():
                 for p in todo:
-                    inst = RebatePayoutPayment(payout=p, method=method, amount=p.receive_amount)
+                    inst = RebatePayoutPayment(payout=p, method=method, amount=p.receive_amount, batch_ref=batch_ref)
                     if method == 'DEDUCT':
                         inst.deduct_month = data['month']
                     else:
@@ -8823,6 +8825,7 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
                 if refs:
                     SalesPayment.objects.filter(batch_ref__in=refs).update(bank_account=account)
                     PurchasePaymentLog.objects.filter(batch_ref__in=refs).update(bank_account=account)
+                    RebatePayoutPayment.objects.filter(batch_ref__in=refs, method='SEPARATE').update(bank_account=account)
                 count = queryset.update(bank_account=account)
                 for ref in refs:
                     rebuild_payment_batch(ref)
@@ -9035,10 +9038,22 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
         if txn.batch_ref:
             # เฉพาะสมุดบัญชี/วันที่ของแถวนี้ (ชุดเดียวกันอาจแยกหลายบัญชี เช่น ลูกค้าตั้งบัญชีรับโอนต่างกัน)
             cond = {'batch_ref': txn.batch_ref, 'bank_account_id': txn.bank_account_id, 'payment_date': txn.txn_date}
+            contract_cond = {'batch_ref': txn.batch_ref, 'bank_account_id': txn.bank_account_id,
+                             'paid_date': txn.txn_date, 'method': 'SEPARATE'}
+            contract_rows = [{
+                'doc': i.payout.display_name, 'url': reverse('admin:stocks_rebatepayout_change', args=[i.payout_id]),
+                'party': i.payout.party_name, 'receipts': '', 'account': i.bank_account, 'date': i.paid_date,
+                'note': ' '.join(x for x in (i.payout.category.name if i.payout.category_id else '',
+                                             i.payout.period_label, i.ref) if x),
+                'amount': -i.amount_thb,
+            } for i in RebatePayoutPayment.objects.filter(**contract_cond).select_related(
+                'payout__contract__customer', 'payout__purchase_contract__supplier', 'payout__customer',
+                'payout__category', 'bank_account').order_by('id')]
             return ([sales_row(p, p.amount, p.remark) for p in SalesPayment.objects.filter(**cond)
                      .select_related(*sales_related).order_by('id')]
                     + [purchase_row(p) for p in PurchasePaymentLog.objects.filter(**cond)
-                       .select_related('purchase_order__supplier', 'bank_account').order_by('id')])
+                       .select_related('purchase_order__supplier', 'bank_account').order_by('id')]
+                    + contract_rows)
         if txn.sales_payment_id:
             p = SalesPayment.objects.select_related(*sales_related).get(pk=txn.sales_payment_id)
             return [sales_row(p, p.amount, p.remark)]
@@ -9122,7 +9137,7 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
                            'charge_other_label': txn.charge_other_label, 'charge_currency': txn.charge_currency,
                            'charge_rate': txn.charge_rate}
         if txn.batch_ref:
-            source = f'ยอด{kind}ก้อนนี้มาจากการกด "ชำระครบ/ปิดยอด" หลายใบพร้อมกัน — ในสมุดบัญชีลงเป็นรายการเดียว'
+            source = f'ยอด{kind}ก้อนนี้มาจากการกดชำระหลายใบ/หลายรายการพร้อมกัน — ในสมุดบัญชีลงเป็นรายการเดียว'
         elif txn.is_factoring_transfer:
             source = "ยอดรับโอนจากแฟคตอริ่งวันนี้ (รวมทุกใบในวันเดียวกัน) — ในสมุดบัญชีลงเป็นรายการเดียว"
         elif txn.source_type == 'MANUAL':
