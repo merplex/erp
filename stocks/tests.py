@@ -553,6 +553,42 @@ class BankTxnChargeTests(TestCase):
         roles = sorted(SalesPayment.objects.filter(receipt=self.receipt).values_list('factoring_role', flat=True))
         self.assertEqual(roles, ['ADVANCE', 'REMAINDER'])
 
+    def test_factoring_transfer_detail_shows_rebate_deduction(self):
+        # ยอดโอนส่วนที่เหลือถูกหัก Rebate -> หน้ารายละเอียดแสดงยอดเต็มของใบ + บรรทัดหัก Rebate (รวม = ยอดในสมุด)
+        from .models import BankAccount, BankTransaction, SalesPayment
+        fx = BankAccount.objects.create(name='FX', account_type='FACTORING', linked_account=self.bank,
+                                        advance_percent=80, factoring_interest_rate=0)
+        Customer.objects.filter(pk=self.customer.pk).update(receiving_account=fx)
+        SalesReceipt.objects.filter(pk=self.receipt.pk).update(grand_total=self.D('1000'))
+        self.client.post('/admin/stocks/salesreceipt/', {
+            'action': 'sell_factoring_by_receipt', '_selected_action': [self.receipt.pk], 'apply': '1',
+            'advance_date': '2026-10-16'})
+        rem = SalesPayment.objects.get(receipt=self.receipt, factoring_role='REMAINDER')
+        SalesPayment.objects.create(order=self.so, amount=self.D('-50'), deduction_kind='REBATE',
+                                    payment_date=rem.factoring_customer_paid_date, bank_account=self.bank)
+        rem.refresh_from_db()
+        self.assertEqual(rem.factoring_net, rem.amount - self.D('50'))
+        txn = BankTransaction.objects.get(bank_account=self.bank, source_type='FACTORING',
+                                          txn_date=rem.payment_date)
+        resp = self.detail(txn)
+        self.assertContains(resp, 'หัก DC/Rebate/ลดหนี้ รอบ')
+        self.assertContains(resp, 'Rebate 50.00')
+        self.assertContains(resp, f'{rem.amount:,.2f}')
+        self.assertEqual(resp.context['total'], txn.amount)
+        # ปรับยอด -20 (ลูกค้าหักจริงน้อยกว่า) -> ยอดหักรวม 30, คำอธิบายต่อท้าย "ปรับยอด Rebate -20.00"
+        from .models import set_deduction_adjustment
+        month = rem.factoring_customer_paid_date.replace(day=1)
+        set_deduction_adjustment(self.customer.pk, month, 'REBATE', self.D('-20'))
+        rem.refresh_from_db()
+        self.assertEqual(rem.factoring_net, rem.amount - self.D('30'))
+        lump = BankTransaction.objects.get(reference='หัก DC/Rebate/ลดหนี้')
+        self.assertEqual(lump.amount, self.D('-30'))
+        self.assertIn('Rebate 50.00', lump.description)
+        self.assertIn('ปรับยอด Rebate -20.00', lump.description)
+        set_deduction_adjustment(self.customer.pk, month, 'REBATE', 0)  # 0 = ลบยอดปรับ
+        rem.refresh_from_db()
+        self.assertEqual(rem.factoring_net, rem.amount - self.D('50'))
+
 
 class SubmitOnceTests(TestCase):
     """ฟอร์มเดิม (รหัส _once เดียวกัน) ถูกส่งซ้ำ -> บันทึกครั้งเดียว / ครั้งแรกไม่ได้บันทึก -> ส่งใหม่ได้"""
@@ -656,6 +692,43 @@ class ShipmentAccountingReceivePaymentTests(TestCase):
         self.assertEqual({c.args[1] for c in resync.call_args_list}, {last_month, this_month})
         self.assertEqual(rows.all().count(), 2)
         self.assertEqual({r.deduct_month for r in rows.all()}, {this_month})
+
+    def test_confirm_dc_with_adjustment(self):
+        from .models import BankTransaction, DeductionAdjustment, SalesDeliveryLog
+        SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in self.logs]).update(dc_amount=self.D('10'))
+        month = datetime.date(2026, 12, 1)
+        data = {'action': 'confirm_dc_only', 'apply': '1', 'month': month.isoformat(),
+                '_selected_action': [l.pk for l in self.logs]}
+        resp = self.client.post(self.url, {**data, 'adjustment': '-1.50'}, follow=True)
+        self.assertContains(resp, 'ปรับยอด DC -1.50')
+        adj = DeductionAdjustment.objects.get()
+        self.assertEqual((adj.month, adj.kind, adj.amount), (month, 'DC', self.D('-1.50')))
+        # ไม่ได้จ่ายผ่านแฟคตอริ่ง -> แถวแยก (หักน้อยลง 1.50 = เงินเข้า)
+        self.assertEqual(BankTransaction.objects.get(deduction_adjustment=adj).amount, self.D('1.50'))
+        # ว่าง = ไม่เปลี่ยน, กรอกใหม่ = แทน, 0 = ลบ
+        self.client.post(self.url, data)
+        self.assertEqual(DeductionAdjustment.objects.get().amount, self.D('-1.50'))
+        self.client.post(self.url, {**data, 'adjustment': '2'})
+        self.assertEqual(DeductionAdjustment.objects.get().amount, self.D('2'))
+        self.client.post(self.url, {**data, 'adjustment': '0'})
+        self.assertFalse(DeductionAdjustment.objects.exists())
+        self.assertFalse(BankTransaction.objects.filter(deduction_adjustment__isnull=False).exists())
+        for bad in ('abc', '1.234'):
+            self.assertEqual(self.client.post(self.url, {**data, 'adjustment': bad}).status_code, 200, bad)
+        self.assertFalse(DeductionAdjustment.objects.exists())
+
+    def test_adjustment_needs_single_customer(self):
+        from django.utils import timezone
+        from .models import DeductionAdjustment, Product, SalesDeliveryLog
+        other = Customer.objects.create(company_name='C2', contact_person='P', address='A', phone='0')
+        so2 = SalesOrder.objects.create(customer=other, order_date=datetime.date(2026, 9, 1), vat_percent=self.D('7'))
+        log2 = SalesDeliveryLog.objects.create(sales_order=so2, product=Product.objects.create(name='Z', sale_price=0),
+                                               quantity_shipped=1,
+                                               shipped_date=timezone.make_aware(datetime.datetime(2026, 9, 21, 10)))
+        resp = self.client.post(self.url, {'action': 'confirm_dc_only', 'apply': '1', 'month': '2026-12-01',
+                                           'adjustment': '-1', '_selected_action': [self.logs[0].pk, log2.pk]})
+        self.assertContains(resp, 'ลูกค้าเดียวกันทั้งหมด')
+        self.assertFalse(DeductionAdjustment.objects.exists())
 
     def test_confirm_page_lists_iv_once(self):
         resp = self.client.post(self.url, {'action': 'receive_payment',

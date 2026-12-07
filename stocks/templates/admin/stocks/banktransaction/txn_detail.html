@@ -72,7 +72,7 @@
                 <td style="padding:8px;">{{ r.party|default:"-" }}</td>
                 <td style="padding:8px;">{{ r.account|default:"-" }}</td>
                 <td style="padding:8px;">{{ r.note|default:"-" }}</td>
-                <td style="padding:8px;text-align:right;">{{ r.amount|floatformat:"2g" }}</td>
+                <td style="padding:8px;text-align:right;{% if r.amount < 0 %}color:#dc2626;{% endif %}">{{ r.amount|floatformat:"2g" }}</td>
             </tr>
         {% empty %}
             <tr><td colspan="6" style="padding:8px;">ไม่พบรายการ (อาจถูกลบไปแล้ว)</td></tr>

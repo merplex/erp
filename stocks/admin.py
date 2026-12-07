@@ -4879,6 +4879,12 @@ class DeductMonthForm(forms.Form):
         help_text="ยอดจะถูกหักจากเงินเข้าของลูกค้าในเดือนนี้ (ลงวันที่ตาม \"วันกำหนดชำระเงิน\" ของลูกค้า) "
                   "ถ้าลูกค้าจ่ายเดือนนี้ผ่านแฟคตอริ่ง จะหักจากยอดส่วนที่เหลือที่แฟคตอริ่งโอนให้ "
                   "เลือกซ้ำเพื่อย้ายเดือนได้")
+    adjustment = forms.DecimalField(
+        label="ปรับยอด (+/-)", required=False, max_digits=16, decimal_places=2,
+        widget=forms.TextInput(attrs={'placeholder': 'เช่น -1985.04', 'inputmode': 'decimal', 'style': 'width:200px'}),
+        help_text="ให้ยอดหักรอบเดือนนี้ตรงกับที่ลูกค้าหักจริง: + = หักเพิ่ม, - = หักน้อยลง "
+                  "(ยอดเดียวต่อลูกค้า/เดือน/ประเภท กรอกใหม่ = แทนยอดเดิม, 0 = ลบยอดปรับ, ว่าง = ไม่เปลี่ยน) "
+                  "แสดงต่อท้ายรายการ \"ลูกค้าหักจากยอดชำระ\"")
 
 @admin.action(description="🎯 ปิดยอด: กรณีพิเศษ/รับไม่ครบ (SETTLED)")
 def settle_income_special(modeladmin, request, queryset):
@@ -6840,9 +6846,15 @@ class ShipmentAccountingAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModel
         """ขั้นที่ 2 ของ action ยืนยัน DC/Rebate: เลือกรอบเดือนที่จะหัก (หักจากเงินเข้าของลูกค้าในเดือนนั้น)"""
         if 'apply' in request.POST:
             form = DeductMonthForm(request.POST)
+            logs = list(queryset.select_related('sales_order__customer', 'product'))
+            adjustment = form.cleaned_data.get('adjustment') if form.is_valid() else None
+            customers = {log.sales_order.customer_id for log in logs}
+            if adjustment is not None and (len(kinds) != 1 or len(customers) != 1 or None in customers):
+                form.add_error('adjustment', "ปรับยอดได้เมื่อรายการที่เลือกเป็นลูกค้าเดียวกันทั้งหมด")
             if form.is_valid():
                 month = form.cleaned_data['month']
-                logs = list(queryset.select_related('sales_order__customer', 'product'))
+                if adjustment is not None:
+                    set_deduction_adjustment(customers.pop(), month, kinds[0], adjustment)
                 for log in logs:
                     if revenue and not log.is_revenue_confirmed:
                         log.is_revenue_confirmed = True
@@ -6850,7 +6862,12 @@ class ShipmentAccountingAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModel
                 # คำนวณแฟคตอริ่งครั้งเดียวตอนจบ (ทีละแถว = หลายร้อยแถวช้าจน timeout)
                 count = apply_dc_rebate_deductions_bulk(logs, kinds, month)
                 names = ' + '.join('DC' if k == 'DC' else 'Rebate' for k in kinds)
-                self.message_user(request, f"ยืนยัน {names} {count} รายการ หักรอบ {thai_month_label(month)} แล้ว",
+                note = ''
+                if adjustment:
+                    note = f" (ปรับยอด {names} {adjustment:+,.2f})"
+                elif adjustment is not None:
+                    note = " (ลบยอดปรับแล้ว)"
+                self.message_user(request, f"ยืนยัน {names} {count} รายการ หักรอบ {thai_month_label(month)} แล้ว{note}",
                                   messages.SUCCESS)
                 return None
         else:
@@ -8855,13 +8872,45 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
         sales_related = ('order__customer', 'receipt', 'bank_account')
         if txn.is_factoring_transfer:
             # รับโอนจากแฟคตอริ่งวันนั้น = ยอดสุทธิของทุกใบ (เบิกล่วงหน้า/ส่วนที่เหลือ/รับเงินปกติ) + ภาษีหัก ณ ที่จ่ายคืน
+            # ส่วนที่เหลือแสดงยอดเต็มของใบ แล้วแยกบรรทัดหักดอกเบี้ย / หัก DC-Rebate-ลดหนี้ ให้เห็นว่ายอดโอนสุทธิมาจากไหน
+            # (ใบที่ถูกหักจนหมดก็ยังแสดง — เดิมแสดงยอดหลังหักและซ่อนใบที่เหลือ 0 ทำให้ไม่เห็นยอด Rebate ที่หัก)
             labels = {'ADVANCE': "เบิกล่วงหน้า", 'REMAINDER': "ส่วนที่เหลือ", '': "รับเงิน (ไม่ได้ขายแฟคตอริ่ง)"}
-            rows = [sales_row(p, round_money(p.factoring_net), labels.get(p.factoring_role, p.factoring_role))
-                    for p in SalesPayment.objects.filter(
-                        bank_account__account_type='FACTORING', bank_account__linked_account_id=txn.bank_account_id,
-                        payment_date=txn.txn_date).exclude(factoring_net=0).select_related(*sales_related)
-                    .order_by('bank_account__name', 'id')]
+            rows, interest, deducted = [], Decimal(0), {}
+            for p in (SalesPayment.objects.filter(
+                    bank_account__account_type='FACTORING', bank_account__linked_account_id=txn.bank_account_id,
+                    payment_date=txn.txn_date).filter(~Q(factoring_net=0) | Q(factoring_role='REMAINDER'))
+                    .select_related(*sales_related).order_by('bank_account__name', 'id')):
+                if p.factoring_role != 'REMAINDER':
+                    rows.append(sales_row(p, round_money(p.factoring_net), labels.get(p.factoring_role, '')))
+                    continue
+                gross = round_money(p.amount)
+                rows.append(sales_row(p, gross, labels['REMAINDER']))
+                diff = gross - round_money(p.factoring_net)
+                part = min(round_money(p.factoring_interest or 0), diff)
+                interest += part
+                month = (p.factoring_customer_paid_date or _as_date(p.payment_date)).replace(day=1)
+                key = (p.order.customer_id, month)
+                deducted[key] = deducted.get(key, Decimal(0)) + diff - part
             rows.sort(key=lambda r: (str(r['account']), r['receipts'] or r['doc']))
+            if interest:
+                rows.append({'doc': '', 'url': '', 'party': '', 'receipts': '', 'account': '', 'date': txn.txn_date,
+                             'note': "หักดอกเบี้ยแฟคตอริ่ง (ส่วนที่เหลือ)", 'amount': -interest})
+            for (customer_id, month), amount in sorted(deducted.items(), key=lambda kv: (kv[0][1], kv[0][0] or 0)):
+                if not amount:
+                    continue
+                lump = (BankTransaction.objects.filter(
+                    source_type='FACTORING', reference='หัก DC/Rebate/ลดหนี้',
+                    factoring_payment__order__customer_id=customer_id, txn_date__gte=month,
+                    txn_date__lt=add_months(month, 1, 1)).select_related('bank_account').first())
+                note = f"หัก DC/Rebate/ลดหนี้ รอบ {month:%m/%Y}"
+                if lump is not None:
+                    note += f" — ทั้งรอบ: {lump.description}" + (
+                        "" if round_money(-lump.amount) == amount else f" (หักในยอดโอนวันนี้ {amount:,.2f})")
+                rows.append({'doc': 'หัก DC/Rebate/ลดหนี้', 'party': lump.party if lump else '',
+                             'url': (reverse('admin:stocks_banktransaction_changelist')
+                                     + f"?account={lump.bank_account_id}") if lump else '',
+                             'receipts': '', 'account': lump.bank_account if lump else '',
+                             'date': lump.txn_date if lump else txn.txn_date, 'note': note, 'amount': -amount})
             tax = factoring_wht_by_day().get((txn.bank_account_id, txn.txn_date))
             if tax:
                 rows.append({'doc': '', 'url': '', 'party': '', 'receipts': '', 'account': '', 'date': txn.txn_date,

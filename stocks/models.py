@@ -3538,6 +3538,9 @@ class BankTransaction(models.Model):
                                               related_name='bank_txn', editable=False)
     loan_drawdown = models.OneToOneField('LoanDrawdown', null=True, blank=True, on_delete=models.CASCADE,
                                          related_name='bank_txn', editable=False)
+    # ปรับยอดหัก DC/Rebate ของรอบเดือน (ลูกค้าไม่ได้จ่ายผ่านแฟคตอริ่งเดือนนั้น -> แถวแยกในบัญชีหลัก)
+    deduction_adjustment = models.OneToOneField('DeductionAdjustment', null=True, blank=True,
+                                                on_delete=models.CASCADE, related_name='bank_txn', editable=False)
     loan_installment = models.OneToOneField('LoanInstallment', null=True, blank=True, on_delete=models.CASCADE,
                                             related_name='bank_txn', editable=False)
     # แถวที่ระบบสร้างตามแถวรับเงินแฟคตอริ่ง (ADVANCE/REMAINDER) — 1 แถวรับเงินมีได้หลายแถว (ดอกเบี้ย/โอนออก/โอนเข้า)
@@ -4919,7 +4922,20 @@ def resync_factoring_month(customer_id, month):
                  .aggregate(t=Sum('amount'))['t'] or 0)
     rebate_total = -(SalesPayment.objects.filter(order__customer_id=customer_id, deduct_month=month,
                                                  deduction_kind='REBATE').aggregate(t=Sum('amount'))['t'] or 0)
-    carry = round_money(dc_total + rebate_total)
+    # ปรับยอด (+ หักเพิ่ม / - หักน้อยลง) ให้ตรงกับที่ลูกค้าหักจริง — กรอกตอนยืนยัน DC/Rebate ใน A5
+    adjustments = list(DeductionAdjustment.objects.filter(customer_id=customer_id, month=month).exclude(amount=0)
+                       .order_by('kind'))
+    adj_total = round_money(sum((a.amount for a in adjustments), Decimal(0)))
+    carry = round_money(dc_total + rebate_total) + adj_total
+    if remainders:  # หักรวมในยอดส่วนที่เหลือ (รายการรวมด้านล่าง) — ไม่มีแถวแยก
+        BankTransaction.objects.filter(deduction_adjustment__in=adjustments).delete()
+    else:
+        for a in adjustments:  # ไม่ได้จ่ายผ่านแฟคตอริ่งเดือนนี้ -> แถวแยกในบัญชีหลัก (วันกำหนดชำระของลูกค้า)
+            BankTransaction.objects.update_or_create(deduction_adjustment=a, defaults={
+                'bank_account_id': default_bank_account_id(), 'source_type': 'DC_REBATE',
+                'txn_date': deduction_date_in_month(a.customer, month), 'amount': -round_money(a.amount),
+                'reference': f"ปรับยอด {a.get_kind_display()}", 'party': a.customer.company_name,
+                'description': f"ปรับยอดหัก {a.get_kind_display()} {a.amount:+,.2f} (รอบ {month:%m/%Y})"[:255]})
 
     # ใบลดหนี้ที่ออกหลังขายแฟคตอริ่ง: หักจากส่วนที่เหลือของลูกค้าในเดือนที่เลือกไว้ที่ใบลดหนี้ (deduct_month)
     allocations = factoring_cn_allocations(customer_id)
@@ -4964,7 +4980,8 @@ def resync_factoring_month(customer_id, month):
         # DC/Rebate + ใบลดหนี้ ของรอบเดือนนี้รวมเป็นก้อนเดียว (ไม่รก) — รายละเอียดอยู่ในคำอธิบาย
         parts = [f"DC {dc_total:,.2f}" if dc_total else '', f"Rebate {rebate_total:,.2f}" if rebate_total else '',
                  f"ลดหนี้ {cn_total:,.2f} ({', '.join(cn_docs)})" if cn_total else '']
-        BankTransaction.objects.create(amount=-round_money(dc_total + rebate_total + cn_total),
+        parts += [f"ปรับยอด {a.get_kind_display()} {a.amount:+,.2f}" for a in adjustments]
+        BankTransaction.objects.create(amount=-(round_money(dc_total + rebate_total + cn_total) + adj_total),
                                        reference='หัก DC/Rebate/ลดหนี้',
                                        description=f"หัก {' + '.join(p for p in parts if p)} "
                                                    f"(รอบ {month:%m/%Y})"[:255], **base)
@@ -5227,6 +5244,43 @@ def apply_dc_rebate_deduction(log, kind, month):
     payment.remark = f"หักค่า {label} สินค้า {log.product.name} [REF-ID:{log.id}] รอบ {month:%m/%Y}"[:200]
     payment.save()
     return payment
+
+
+class DeductionAdjustment(models.Model):
+    """ปรับยอดหัก DC/Rebate ของรอบเดือน ให้ตรงกับที่ลูกค้าหักจริง (กรอกตอนยืนยันใน A5)
+    + = หักเพิ่ม / - = หักน้อยลง — 1 ยอดต่อ (ลูกค้า, เดือน, ประเภท), รวมในรายการ "หัก DC/Rebate/ลดหนี้" ของเดือนนั้น"""
+    customer = models.ForeignKey(Customer, on_delete=models.CASCADE, related_name='deduction_adjustments',
+                                 verbose_name="ลูกค้า")
+    month = models.DateField(verbose_name="หักรอบเดือน")
+    kind = models.CharField(max_length=10, choices=SalesPayment.DEDUCTION_KINDS, verbose_name="ประเภท")
+    amount = models.DecimalField(max_digits=18, decimal_places=4, verbose_name="ปรับยอด (+ หักเพิ่ม / - หักน้อยลง)")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('customer', 'month', 'kind')
+        verbose_name = "ปรับยอดหัก DC/Rebate"
+        verbose_name_plural = "ปรับยอดหัก DC/Rebate"
+
+    def __str__(self):
+        return f"{self.customer} {self.get_kind_display()} {self.month:%m/%Y} {self.amount:+,.2f}"
+
+
+@receiver(post_save, sender=DeductionAdjustment)
+@receiver(post_delete, sender=DeductionAdjustment)
+def _deduction_adjustment_resync(sender, instance, **kwargs):
+    if not _in_factoring_bulk():
+        resync_factoring_month(instance.customer_id, instance.month)
+
+
+def set_deduction_adjustment(customer_id, month, kind, amount):
+    """ตั้งยอดปรับของ (ลูกค้า, เดือน, ประเภท): 0 = ลบยอดปรับ"""
+    month = month.replace(day=1)
+    if not amount:
+        DeductionAdjustment.objects.filter(customer_id=customer_id, month=month, kind=kind).delete()
+        return None
+    adj, _ = DeductionAdjustment.objects.update_or_create(customer_id=customer_id, month=month, kind=kind,
+                                                          defaults={'amount': amount})
+    return adj
 
 
 def apply_dc_rebate_deductions_bulk(logs, kinds, month):
