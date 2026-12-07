@@ -7452,7 +7452,8 @@ class ManualPayoutForm(forms.ModelForm):
     """A6 สร้างรายการเอง: ชื่อรายการ / ลูกค้า / ประเภทสัญญา / วันครบกำหนด / ยอดชำระ (ทศนิยม 4 ตำแหน่ง)"""
     rebate_amount = forms.DecimalField(
         label="ยอดชำระ", max_digits=18, decimal_places=4, min_value=Decimal('0.0001'),
-        widget=forms.TextInput(attrs={'inputmode': 'decimal', 'placeholder': '0.0000'}),
+        widget=forms.TextInput(attrs={'inputmode': 'decimal', 'placeholder': '0.0000',
+                                      'class': ' '.join(INPUT_CLASSES), 'style': 'max-width:220px;'}),
         error_messages={'max_decimal_places': "ทศนิยมได้ไม่เกิน 4 ตำแหน่ง",
                         'max_digits': "ตัวเลขยาวเกินไป", 'invalid': "กรอกเป็นตัวเลข",
                         'min_value': "ยอดชำระต้องมากกว่า 0"})
