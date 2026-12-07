@@ -85,9 +85,9 @@
         <input type="hidden" name="action" value="{{ action_name }}">
         <input type="hidden" name="apply" value="1">
         <button type="submit" style="background:#2563eb;color:#fff;border:none;padding:10px 20px;border-radius:4px;cursor:pointer;">✅ สร้างใบสรุป (A6) เฉพาะที่ติ๊ก</button>
-        <a href="#" onclick="window.history.back();" style="margin-left:10px;color:#666;">ยกเลิก</a>
+        <a href="#" onclick="window.history.back(); return false;" style="margin-left:10px;color:#666;">ยกเลิก</a>
     {% else %}
-        <p><a href="#" onclick="window.history.back();">← กลับ</a></p>
+        <p><a href="#" onclick="window.history.back(); return false;">← กลับ</a></p>
     {% endif %}
     </form>
 </div>

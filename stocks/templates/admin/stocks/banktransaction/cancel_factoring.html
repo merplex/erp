@@ -43,7 +43,7 @@
         <input type="hidden" name="action" value="{{ action_name }}">
         <input type="hidden" name="apply" value="1">
         <button type="submit" style="background:#dc2626;color:#fff;border:none;padding:10px 20px;border-radius:4px;cursor:pointer;">↩️ ยืนยันยกเลิก {{ rows|length }} รายการ</button>
-        <a href="#" onclick="window.history.back();" style="margin-left:10px;color:#666;">กลับ</a>
+        <a href="#" onclick="window.history.back(); return false;" style="margin-left:10px;color:#666;">กลับ</a>
     </form>
 </div>
 {% endblock %}

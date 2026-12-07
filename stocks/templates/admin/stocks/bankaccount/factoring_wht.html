@@ -43,7 +43,7 @@
         {% if can_apply %}
         <button type="submit" style="background:#2563eb;color:#fff;border:none;padding:10px 20px;border-radius:4px;cursor:pointer;">✅ ใส่ภาษีเข้าเอกสารที่เลือก และเคลียร์ภาษีค้าง</button>
         {% endif %}
-        <a href="#" onclick="window.history.back();" style="margin-left:10px;color:#666;">กลับ</a>
+        <a href="#" onclick="window.history.back(); return false;" style="margin-left:10px;color:#666;">กลับ</a>
     </form>
 </div>
 {% endblock %}

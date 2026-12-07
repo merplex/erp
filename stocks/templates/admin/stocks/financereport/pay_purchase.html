@@ -69,7 +69,7 @@
         <input type="hidden" name="apply" value="1">
         <div style="margin:16px 0;">{{ form.as_p }}</div>
         <button type="submit" style="background:#2563eb;color:#fff;border:none;padding:10px 20px;border-radius:4px;cursor:pointer;">✅ ยืนยันจ่ายเงิน</button>
-        <a href="#" onclick="window.history.back();" style="margin-left:10px;color:#666;">ยกเลิก</a>
+        <a href="#" onclick="window.history.back(); return false;" style="margin-left:10px;color:#666;">ยกเลิก</a>
     </form>
     <script>
     (function () {
@@ -100,7 +100,7 @@
     })();
     </script>
     {% else %}
-    <p><a href="#" onclick="window.history.back();">← กลับ</a></p>
+    <p><a href="#" onclick="window.history.back(); return false;">← กลับ</a></p>
     {% endif %}
 </div>
 {% endblock %}
