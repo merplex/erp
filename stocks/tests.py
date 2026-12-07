@@ -801,6 +801,22 @@ class ShipmentAccountingReceivePaymentTests(TestCase):
         self.assertTrue(all(SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in self.logs])
                             .values_list('is_dc_confirmed', flat=True)))
 
+    def test_bigc_dc_green_before_sep(self):
+        import importlib
+        from unittest import mock
+        from django.apps import apps as django_apps
+        from django.utils import timezone
+        from .models import SalesDeliveryLog, SalesPayment
+        aug = SalesDeliveryLog.objects.filter(pk=self.logs[0].pk)
+        aug.update(shipped_date=timezone.make_aware(datetime.datetime(2026, 8, 31, 23, 0)))
+        mig = importlib.import_module('stocks.migrations.0133_bigc_dc_green_before_202609')
+        with mock.patch.object(importlib.import_module('stocks.migrations.0128_bigc_rebate_confirm_to_20261031'),
+                               'IVS', [(self.receipt.receipt_number, 2, '0')]):
+            mig.mark_dc(django_apps, None)
+        self.assertTrue(aug.get().is_dc_confirmed)  # 31/08 23:00 เวลาไทย = ก่อน 01/09
+        self.assertFalse(SalesDeliveryLog.objects.get(pk=self.logs[1].pk).is_dc_confirmed)  # 21/09 ไม่แตะ
+        self.assertFalse(SalesPayment.objects.exists())
+
     def test_confirm_page_lists_iv_once(self):
         resp = self.client.post(self.url, {'action': 'receive_payment',
                                            '_selected_action': [l.pk for l in self.logs]})
