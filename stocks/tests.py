@@ -836,6 +836,34 @@ class ShipmentAccountingReceivePaymentTests(TestCase):
         self.assertFalse(SalesDeliveryLog.objects.filter(is_revenue_confirmed=True).exists())
 
 
+class SalesRebatePerIvPaidTests(TestCase):
+    """A7 สัญญาขาย: รับเงินครบดูราย IV — SO เดียวมีหลาย IV (ลูกค้าห้าง) IV เก่าที่จ่ายแล้วต้องเข้าเงื่อนไข"""
+
+    def test_paid_iv_eligible_even_if_so_partially_paid(self):
+        from decimal import Decimal
+        from django.utils import timezone
+        from .models import (Product, SalesContract, ContractCondition, SalesDeliveryLog,
+                             sales_rebate_candidates)
+        customer = Customer.objects.create(company_name='BigC', contact_person='P', address='A', phone='0')
+        so = SalesOrder.objects.create(customer=customer, order_date=datetime.date(2026, 9, 1),
+                                       vat_percent=Decimal('7'))
+        product = Product.objects.create(name='Bag', sale_price=0)
+        mk = lambda d: SalesDeliveryLog.objects.create(
+            sales_order=so, product=product, quantity_shipped=1,
+            shipped_date=timezone.make_aware(datetime.datetime(2026, 9, d, 10)))
+        old, new = mk(10), mk(20)
+        SalesReceipt.objects.filter(sales_order=so).update(grand_total=Decimal('1000'))
+        SalesDeliveryLog.objects.filter(pk=old.pk).update(is_revenue_confirmed=True)  # IV เก่า = Paid
+        self.assertNotIn(SalesOrder.objects.get(pk=so.pk).payment_status, ('Paid', 'SETTLED'))
+        contract = SalesContract.objects.create(customer=customer, contract_name='K',
+                                                start_date=datetime.date(2026, 9, 1),
+                                                end_date=datetime.date(2026, 12, 31))
+        ContractCondition.objects.create(contract=contract, value=Decimal('5'))
+        paid = [l['delivery'].pk for r in sales_rebate_candidates(contract) for l in r['lines']]
+        unpaid = [l['delivery'].pk for r in sales_rebate_candidates(contract, False) for l in r['lines']]
+        self.assertEqual((paid, unpaid), ([old.pk], [new.pk]))
+
+
 class RebatePayoutDeductTests(TestCase):
     """A6 สัญญาขาย: หักจากเงินลูกค้า (แทนจ่ายแยก) — 1 รายการ Sale Contract ต่อใบ ไม่รวมกับก้อน DC/Rebate ของ A5"""
 
@@ -994,6 +1022,75 @@ class RebatePayoutDeductTests(TestCase):
         self.assertEqual(self.client.post(url, data).status_code, 302)
         self.assertEqual(self.status(self.payouts[0]), 'PAID')
         self.assertContains(self.client.get('/admin/stocks/rebatepayout/'), 'จ่ายแล้ว')
+
+
+    # ---- A6 รายการที่สร้างเอง (ไม่ได้มาจากสัญญา A7) ----
+    def manual(self, amount='12.3456', **extra):
+        from .models import PayoutCategory
+        data = {'title': 'ค่าวางสินค้าใหม่', 'customer': self.customer.pk,
+                'category': PayoutCategory.objects.get_or_create(name='สินค้าใหม่')[0].pk,
+                'payout_date': '2026-11-10', 'rebate_amount': amount, 'ref_invoice': ''}
+        data.update(extra)
+        return self.client.post('/admin/stocks/rebatepayout/add/', data)
+
+    def test_manual_create_and_bad_inputs(self):
+        from .models import RebatePayout
+        self.assertEqual(self.client.get('/admin/stocks/rebatepayout/add/').status_code, 200)
+        for bad in ('abc', '1.23456', '-5', '0', '99999999999999999999', ''):
+            resp = self.manual(bad)
+            self.assertEqual(resp.status_code, 200, bad)
+        self.assertEqual(self.manual(title='').status_code, 200)
+        self.assertEqual(self.manual(customer='').status_code, 200)
+        self.assertFalse(RebatePayout.objects.filter(contract__isnull=True).exists())
+        self.assertEqual(self.manual().status_code, 302)
+        p = RebatePayout.objects.get(contract__isnull=True)
+        self.assertEqual((p.title, p.rebate_amount, p.status, p.period_start), (
+            'ค่าวางสินค้าใหม่', self.D('12.3456'), 'PENDING', datetime.date(2026, 11, 10)))
+        self.assertEqual(self.client.get(f'/admin/stocks/rebatepayout/{p.pk}/change/').status_code, 200)
+        resp = self.client.get('/admin/stocks/rebatepayout/')
+        self.assertContains(resp, 'ค่าวางสินค้าใหม่')
+        self.assertContains(resp, 'รอจ่าย')
+
+    def test_manual_pay_general_with_time(self):
+        from .models import BankTransaction, RebatePayout
+        self.manual('100.5')
+        p = RebatePayout.objects.get(contract__isnull=True)
+        resp = self.pay([p], amounts={})
+        self.assertEqual(resp.status_code, 302)
+        data = {'action': 'pay_separately', 'apply': '1', 'bank_account': self.bank.pk,
+                'payment_date': '2026-12-05', 'payment_time': '14:30', '_selected_action': [p.pk]}
+        p2 = RebatePayout.objects.create(title='X', customer=self.customer, payout_date=datetime.date(2026, 12, 1),
+                                         period_start=datetime.date(2026, 12, 1), period_end=datetime.date(2026, 12, 1),
+                                         rebate_amount=self.D('7'))
+        data['_selected_action'] = [p2.pk]
+        self.assertEqual(self.client.post('/admin/stocks/rebatepayout/', data).status_code, 302)
+        row = BankTransaction.objects.get(rebate_installment__payout=p2)
+        self.assertEqual((row.bank_account_id, row.amount, row.txn_date), (self.bank.pk, self.D('-7'), datetime.date(2026, 12, 5)))
+        self.assertIn('เวลา 14:30', row.description)
+        self.assertEqual(self.status(p), 'PAID')  # ไม่หายจากหน้ารายการ แสดงสถานะ + วิธี
+        resp = self.client.get('/admin/stocks/rebatepayout/')
+        self.assertContains(resp, 'จ่ายแล้ว')
+        self.assertContains(resp, 'ทั่วไป')
+
+    def test_manual_deduct_appended_to_factoring_detail(self):
+        from .models import BankTransaction, RebatePayout, factoring_settlement
+        fx = self.sell_factoring()
+        before = self.transfer_total()
+        self.manual('25')
+        p = RebatePayout.objects.get(contract__isnull=True)
+        self.assertEqual(self.deduct(payouts=[p]).status_code, 302)
+        self.assertEqual(self.status(p), 'PAID')
+        self.assertEqual(before - self.transfer_total(), self.D('25'))
+        row = BankTransaction.objects.get(rebate_installment__payout=p)
+        self.assertEqual((row.bank_account_id, row.amount), (fx.pk, self.D('-25')))
+        self.assertIn('ค่าวางสินค้าใหม่', row.description)
+        self.assertIn('สินค้าใหม่', row.description)
+        txn = BankTransaction.objects.filter(bank_account=self.bank, source_type='FACTORING').order_by('-txn_date').first()
+        resp = self.client.get(f'/admin/stocks/banktransaction/{txn.pk}/detail/')
+        self.assertContains(resp, 'ค่าวางสินค้าใหม่')
+        sheet = factoring_settlement(fx, row.factoring_payment.payment_date)
+        self.assertIn(self.D('25'), [d['amount'] for g in sheet['batches'] for d in g.get('deductions', [])])
+        self.assertContains(self.client.get('/admin/stocks/rebatepayout/'), 'ตามกำหนดชำระ')
 
 
 class ProductionPlanStartedTests(TestCase):

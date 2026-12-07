@@ -2632,6 +2632,20 @@ class ContractCondition(models.Model):
         verbose_name = "เงื่อนไขสัญญา"
         verbose_name_plural = "เงื่อนไขสัญญา"
 
+class PayoutCategory(models.Model):
+    """ประเภทสัญญาของรายการที่สร้างเองใน A6 (ส่งเสริมการขาย / สินค้าใหม่ / อื่นๆ) — เพิ่ม/แก้ชื่อ/ลบได้จากช่องเลือก"""
+    name = models.CharField(max_length=100, unique=True, verbose_name="ประเภทสัญญา",
+                            error_messages={'unique': "มีประเภทนี้อยู่แล้ว"})
+
+    class Meta:
+        ordering = ['id']
+        verbose_name = "ประเภทสัญญา (A6)"
+        verbose_name_plural = "ประเภทสัญญา (A6)"
+
+    def __str__(self):
+        return self.name
+
+
 class RebatePayout(models.Model):
     """A6. รายการสัญญาซื้อ/ขาย — 1 ใบ = ยอดที่ต้องจ่ายตามสัญญา 1 รอบ (เงินออกทั้งสองฝั่ง เป็นรายการจ่ายแยก ไม่หัก/เพิ่มใน SO/PO)
     ขาย (contract): Rebate ตามสัญญาขาย | ซื้อ (purchase_contract): ค่าคอมฯ ตามสัญญาซื้อ"""
@@ -2654,8 +2668,15 @@ class RebatePayout(models.Model):
     period_end = models.DateField(verbose_name="ยอดสะสมถึงวันที่")
     payout_date = models.DateField(verbose_name="กำหนดวันที่ต้องจ่าย")
     
-    total_sales_amount = models.DecimalField(max_digits=12, decimal_places=2, verbose_name="ยอดซื้อ/ขายในรอบ (ก่อน VAT)")
-    rebate_amount = models.DecimalField(max_digits=12, decimal_places=2, verbose_name="ค่าคอมฯ/Rebate")
+    total_sales_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0,
+                                             verbose_name="ยอดซื้อ/ขายในรอบ (ก่อน VAT)")
+    rebate_amount = models.DecimalField(max_digits=18, decimal_places=4, verbose_name="ค่าคอมฯ/Rebate")
+    # รายการที่สร้างเองใน A6 (ไม่ได้มาจากสัญญา A7/A8): ชื่อรายการ + ลูกค้า (ผูกบัญชี/รอบรับชำระ) + ประเภทสัญญา
+    title = models.CharField(max_length=255, blank=True, default='', verbose_name="ชื่อรายการ")
+    customer = models.ForeignKey('Customer', on_delete=models.PROTECT, null=True, blank=True,
+                                 related_name='manual_payouts', verbose_name="ลูกค้า")
+    category = models.ForeignKey(PayoutCategory, on_delete=models.PROTECT, null=True, blank=True,
+                                 related_name='payouts', verbose_name="ประเภทสัญญา")
     # ฝั่งซื้อเลือกได้ว่าคิดค่าคอมฯ เป็นบาท หรือสกุลของใบสั่งซื้อ — ฝั่งขายเป็นบาทเสมอ
     currency = models.CharField(max_length=3, choices=CURRENCY_CHOICES, default='THB', verbose_name="สกุลเงิน")
 
@@ -2667,6 +2688,38 @@ class RebatePayout(models.Model):
     @property
     def is_purchase(self):
         return bool(self.purchase_contract_id)
+
+    @property
+    def is_manual(self):
+        return not self.contract_id and not self.purchase_contract_id
+
+    @property
+    def sales_customer(self):
+        """ลูกค้าฝั่งขาย (สัญญาขาย หรือรายการที่สร้างเอง) — None = สัญญาซื้อ"""
+        if self.contract_id:
+            return self.contract.customer
+        return self.customer if self.customer_id else None
+
+    @property
+    def display_name(self):
+        if self.contract_id:
+            return self.contract.contract_name
+        if self.purchase_contract_id:
+            return self.purchase_contract.contract_name
+        return self.title or '-'
+
+    @property
+    def party_name(self):
+        if self.purchase_contract_id:
+            return self.purchase_contract.supplier.company_name
+        customer = self.sales_customer
+        return customer.company_name if customer else '-'
+
+    @property
+    def period_label(self):
+        if self.is_manual or not self.period_start:
+            return ''
+        return f"({self.period_start:%d/%m/%Y}–{self.period_end:%d/%m/%Y})"
 
     @property
     def paid_total(self):
@@ -2711,13 +2764,14 @@ class RebatePayoutPayment(models.Model):
     """A6 งวดจ่ายของใบสรุป — 1 ใบจ่ายได้หลายงวดจนครบยอด แต่ละงวดเลือกวิธีเอง
     SEPARATE = จ่ายแยก (โอนออกจากสมุดบัญชี) | DEDUCT = หักจากเงินลูกค้าในเดือนที่เลือก (สัญญาขายเท่านั้น)
     สมุดบัญชี 1 รายการต่องวด (หัก = "Sale Contract" แยกจากก้อน DC/Rebate ของ A5, สร้างใน resync_factoring_month)"""
-    METHOD_CHOICES = [('SEPARATE', 'จ่ายแยก (โอนออก)'), ('DEDUCT', 'หักจากเงินลูกค้า')]
+    METHOD_CHOICES = [('SEPARATE', 'ทั่วไป (จ่ายจากบัญชี)'), ('DEDUCT', 'ตามกำหนดชำระ (หักจากยอดรับชำระ)')]
     payout = models.ForeignKey(RebatePayout, on_delete=models.CASCADE, related_name='installments',
                                verbose_name="ใบสรุป")
     method = models.CharField(max_length=10, choices=METHOD_CHOICES, default='SEPARATE', verbose_name="วิธีจ่าย")
     amount = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal('0.01'))],
                                  verbose_name="ยอดงวดนี้")
     paid_date = models.DateField(null=True, blank=True, verbose_name="วันที่จ่าย", help_text="จ่ายแยก")
+    paid_time = models.TimeField(null=True, blank=True, verbose_name="เวลาที่จ่าย", help_text="ชำระทั่วไป")
     bank_account = models.ForeignKey('BankAccount', on_delete=models.PROTECT, null=True, blank=True,
                                      related_name='+', verbose_name="จ่ายจากสมุดบัญชี", help_text="จ่ายแยก")
     deduct_month = models.DateField(null=True, blank=True, verbose_name="หักรอบเดือน", help_text="หักจากเงินลูกค้า")
@@ -2744,8 +2798,8 @@ class RebatePayoutPayment(models.Model):
         if payout is None:
             return
         if self.method == 'DEDUCT':
-            if payout.purchase_contract_id or not payout.contract_id:
-                raise ValidationError({'method': "หักจากเงินลูกค้าได้เฉพาะสัญญาขาย"})
+            if payout.sales_customer is None:
+                raise ValidationError({'method': "ชำระตามกำหนดได้เฉพาะรายการที่มีลูกค้า (สัญญาขาย/รายการที่สร้างเอง)"})
             if not self.deduct_month:
                 raise ValidationError({'deduct_month': "เลือกรอบเดือนที่จะหัก"})
         elif payout.currency != 'THB' and not self.exchange_rate:
@@ -2995,8 +3049,21 @@ def _uncounted_rebate_deliveries(contract, condition, fully_paid=True):
     fully_paid=False: กลับกัน = ใบสั่งขายที่ยังรับเงินไม่ครบ (ยังไม่ถึงกำหนด)"""
     qs = _condition_deliveries(contract, condition).filter(
         shipped_date__date__gte=contract.start_date, shipped_date__date__lte=contract.end_date)
-    qs = (qs.filter if fully_paid else qs.exclude)(sales_order__payment_status__in=FULLY_PAID)
-    return list(qs.select_related('sales_order', 'product'))
+    deliveries = list(qs.select_related('sales_order', 'product'))
+    if not deliveries:
+        return []
+    # รับเงินครบ "ราย IV" (เดิมดูทั้งใบสั่งขาย: SO ของลูกค้าห้าง เช่น Big C มี IV หลายเดือน — ใบใหม่ยังไม่จ่าย
+    # ทำให้ IV เก่าที่รับเงินแล้ว (หรือติ๊ก Paid / ขายแฟคตอริ่งแล้วเงินส่วนที่เหลือเข้าแล้ว) ไม่เข้าเงื่อนไขเลย)
+    # แถวลดหนี้ตาม IV ที่อ้าง; หา IV ไม่เจอ -> ใช้สถานะของใบสั่งขายเหมือนเดิม
+    receipt_of = _delivery_receipts(deliveries)
+    states = receipt_payment_states({d.sales_order_id for d in deliveries})
+
+    def is_paid(d):
+        state = states.get(receipt_of.get(d.pk))
+        if state is not None:
+            return state[0] in ('PAID', 'SETTLED')
+        return d.sales_order.payment_status in FULLY_PAID
+    return [d for d in deliveries if is_paid(d) == fully_paid]
 
 
 def sales_rebate_notes(contract):
@@ -3814,7 +3881,9 @@ def _payment_batch_on_delete(sender, instance, **kwargs):
 def _installment_deduct_key(inst):
     """(ลูกค้า, เดือน) ของงวด "หักจากเงินลูกค้า" — None = จ่ายแยก"""
     if inst.method == 'DEDUCT' and inst.deduct_month:
-        customer_id = SalesContract.objects.filter(pk=inst.payout.contract_id).values_list('customer_id', flat=True).first()
+        payout = inst.payout
+        customer_id = (SalesContract.objects.filter(pk=payout.contract_id).values_list('customer_id', flat=True).first()
+                       if payout.contract_id else payout.customer_id)
         if customer_id:
             return (customer_id, inst.deduct_month)
     return None
@@ -3842,22 +3911,20 @@ def sync_rebate_installment_ledger(inst):
         resync_factoring_month(*key)
         return
     payout = inst.payout
-    period = f"({payout.period_start:%d/%m/%Y}–{payout.period_end:%d/%m/%Y})"
+    period = payout.period_label
     if payout.purchase_contract_id:  # ค่าคอมฯ ตามสัญญาซื้อ = เงินออก (สกุลต่างประเทศ x ExRate ตอนจ่าย)
-        contract = payout.purchase_contract
-        values = {'amount': -inst.amount_thb, 'source_type': 'PURCHASE_COMMISSION',
-                  'party': contract.supplier.company_name}
-    else:
-        contract = payout.contract
-        values = {'amount': -round_money(inst.amount), 'source_type': 'REBATE_PAYOUT',
-                  'party': contract.customer.company_name}
+        values = {'amount': -inst.amount_thb, 'source_type': 'PURCHASE_COMMISSION'}
+    else:  # สัญญาขาย / รายการที่สร้างเองใน A6
+        values = {'amount': -round_money(inst.amount), 'source_type': 'REBATE_PAYOUT'}
+    values['party'] = payout.party_name if payout.party_name != '-' else ''
     part = '' if round_money(inst.amount) >= round_money(payout.rebate_amount or 0) else ' (งวด)'
+    at = f" เวลา {inst.paid_time:%H:%M}" if inst.paid_time else ''
     BankTransaction.objects.update_or_create(rebate_installment=inst, defaults={
         'bank_account_id': inst.bank_account_id, 'factoring_payment': None,
         'txn_date': inst.paid_date or payout.payout_date,
-        'reference': (inst.ref or payout.ref_invoice or contract.contract_name)[:100],
+        'reference': (inst.ref or payout.ref_invoice or payout.display_name)[:100],
         # คำอธิบาย = ชื่อสัญญา ลูกค้า/ผู้จำหน่าย (ช่วงวันที่)
-        'description': f"{contract.contract_name} {values['party']} {period}{part}"[:255],
+        'description': ' '.join(x for x in (payout.display_name, values['party'], period) if x)[:200] + part + at,
         **values,
     })
 
@@ -4739,8 +4806,10 @@ def factoring_settlement(account, day):
             'days': (_as_date(paid) - _as_date(due)).days if paid and due else 0,
             'extra': max(charge, Decimal(0)), 'refund': max(-charge, Decimal(0)),
         })
-    deductions = (BankTransaction.objects.filter(factoring_payment__in=remainders, reference=FACTORING_DEDUCTION_REF)
-                  .select_related('factoring_payment__order'))
+    # หัก DC/Rebate/ลดหนี้ (ก้อนรวม) + รายการ A6 ที่ชำระตามกำหนด (1 บรรทัดต่องวด) — ต่อท้ายกันใน "ลูกค้าหักจากยอดชำระ"
+    deductions = (BankTransaction.objects.filter(factoring_payment__in=remainders)
+                  .filter(models.Q(reference=FACTORING_DEDUCTION_REF) | models.Q(rebate_installment__isnull=False))
+                  .select_related('factoring_payment__order').order_by(models.F('rebate_installment_id').asc(nulls_first=True), 'id'))
     for t in deductions:
         g = groups.get(t.factoring_payment.order.customer_id or 0)
         if g is not None:
@@ -4947,20 +5016,23 @@ def resync_factoring_month(customer_id, month):
 
     # A6 สัญญาขาย งวดที่เลือก "หักจากเงินลูกค้า" เดือนนี้ — แยก 1 รายการต่องวด (Sale Contract) ไม่รวมกับ DC/Rebate
     contract_installments = list(RebatePayoutPayment.objects.filter(
-        payout__contract__customer_id=customer_id, method='DEDUCT', deduct_month=month)
-        .select_related('payout__contract__customer').order_by('payout__payout_date', 'payout_id', 'id'))
+        models.Q(payout__contract__customer_id=customer_id)
+        | models.Q(payout__contract__isnull=True, payout__customer_id=customer_id),
+        method='DEDUCT', deduct_month=month)
+        .select_related('payout__contract__customer', 'payout__customer').order_by('payout__payout_date', 'payout_id', 'id'))
     combined = carry
     for inst in contract_installments:
         payout = inst.payout
         amount = round_money(inst.amount or 0)
-        period = f"({payout.period_start:%d/%m/%Y}–{payout.period_end:%d/%m/%Y})"
+        period = payout.period_label
         part = '' if amount >= round_money(payout.rebate_amount or 0) else ' งวด'
+        label = "Sale Contract" if payout.contract_id else (payout.category.name if payout.category_id else "สัญญา")
         fields = {
             'amount': -amount, 'source_type': 'REBATE_PAYOUT',
-            'reference': (inst.ref or payout.ref_invoice or f"Sale Contract {payout.contract.contract_name}")[:100],
-            'party': payout.contract.customer.company_name,
-            'description': (f"หัก Sale Contract {payout.contract.contract_name} {period}{part} "
-                            f"(รอบ {month:%m/%Y})")[:255],
+            'reference': (inst.ref or payout.ref_invoice or f"{label} {payout.display_name}")[:100],
+            'party': payout.party_name,
+            'description': ' '.join(x for x in (f"หัก {label} {payout.display_name}", period) if x)[:200]
+                           + f"{part} (รอบ {month:%m/%Y})",
         }
         if remainders:  # หักจากส่วนที่เหลือที่แฟคตอริ่งโอนให้
             pay_day = min(r.factoring_customer_paid_date or _as_date(r.payment_date) for r in remainders)
@@ -4969,7 +5041,7 @@ def resync_factoring_month(customer_id, month):
             carry += amount
         else:  # ไม่ได้จ่ายผ่านแฟคตอริ่งเดือนนี้ -> ลงบัญชีหลักแยกรายการ (วันกำหนดชำระของลูกค้า)
             fields.update(bank_account_id=default_bank_account_id(),
-                          txn_date=deduction_date_in_month(payout.contract.customer, month), factoring_payment=None)
+                          txn_date=deduction_date_in_month(payout.sales_customer, month), factoring_payment=None)
         BankTransaction.objects.update_or_create(rebate_installment=inst, defaults=fields)
 
     if remainders and (combined > 0):

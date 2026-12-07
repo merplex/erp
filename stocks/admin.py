@@ -7375,13 +7375,15 @@ class RebatePayoutKindFilter(admin.SimpleListFilter):
     parameter_name = 'kind'
 
     def lookups(self, request, model_admin):
-        return [('sale', "ขาย (Rebate)"), ('purchase', "ซื้อ (ค่าคอมฯ)")]
+        return [('sale', "ขาย (Rebate)"), ('purchase', "ซื้อ (ค่าคอมฯ)"), ('manual', "สร้างเอง (A6)")]
 
     def queryset(self, request, queryset):
         if self.value() == 'sale':
             return queryset.filter(contract__isnull=False)
         if self.value() == 'purchase':
             return queryset.filter(purchase_contract__isnull=False)
+        if self.value() == 'manual':
+            return queryset.filter(contract__isnull=True, purchase_contract__isnull=True)
         return queryset
 
 
@@ -7428,44 +7430,125 @@ class RebatePayoutPaymentInline(UnfoldTabularInline):
         if obj is not None and obj.is_purchase:  # ค่าคอมฯ สัญญาซื้อ = จ่ายแยกเท่านั้น
             rate = ['exchange_rate'] if obj.currency != 'THB' else []
             return ['amount', 'paid_date', 'bank_account', *rate, 'ref']
-        return ['method', 'amount', 'paid_date', 'bank_account', 'deduct_month', 'ref']
+        return ['method', 'amount', 'paid_date', 'paid_time', 'bank_account', 'deduct_month', 'ref']
 
     def get_extra(self, request, obj=None, **kwargs):
         return 1 if obj is not None and obj.outstanding > 0 else 0
 
 
+@admin.register(PayoutCategory)
+class PayoutCategoryAdmin(UnfoldModelAdmin):
+    """ประเภทสัญญาของรายการที่สร้างเองใน A6 — เพิ่ม/แก้ชื่อ/ลบ จากไอคอนข้างช่องเลือกในหน้า A6 ได้เลย"""
+    list_display = ('name',)
+    search_fields = ('name',)
+
+    def get_model_perms(self, request):
+        return {}  # ไม่แสดงเป็นเมนูแยก (จัดการจากช่องเลือกในหน้า A6)
+
+
+class ManualPayoutForm(forms.ModelForm):
+    """A6 สร้างรายการเอง: ชื่อรายการ / ลูกค้า / ประเภทสัญญา / วันครบกำหนด / ยอดชำระ (ทศนิยม 4 ตำแหน่ง)"""
+    rebate_amount = forms.DecimalField(
+        label="ยอดชำระ", max_digits=18, decimal_places=4, min_value=Decimal('0.0001'),
+        widget=forms.TextInput(attrs={'inputmode': 'decimal', 'placeholder': '0.0000'}),
+        error_messages={'max_decimal_places': "ทศนิยมได้ไม่เกิน 4 ตำแหน่ง",
+                        'max_digits': "ตัวเลขยาวเกินไป", 'invalid': "กรอกเป็นตัวเลข",
+                        'min_value': "ยอดชำระต้องมากกว่า 0"})
+
+    class Meta:
+        model = RebatePayout
+        fields = ['title', 'customer', 'category', 'payout_date', 'rebate_amount', 'ref_invoice']
+        labels = {'payout_date': "วันครบกำหนดจ่ายเงิน"}
+        widgets = {'payout_date': forms.DateInput(attrs=BOX_DATE_ATTRS, format='%Y-%m-%d')}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for name in ('title', 'customer', 'category'):
+            self.fields[name].required = True
+        if not self.instance.pk:
+            self.initial.setdefault('category', PayoutCategory.objects.order_by('id').values_list('pk', flat=True).first())
+            self.initial.setdefault('payout_date', timezone.localdate())
+        elif self.instance.rebate_amount is not None:
+            self.initial['rebate_amount'] = _plain_decimal(self.instance.rebate_amount)
+
+    def clean_rebate_amount(self):
+        amount = self.cleaned_data['rebate_amount']
+        if self.instance.pk:
+            paid = self.instance.paid_total
+            if amount is not None and round_money(amount) < round_money(paid):
+                raise ValidationError(f"น้อยกว่ายอดที่ชำระไปแล้ว ({paid:,.2f})")
+        return amount
+
+
+class SeparatePayForm(PaymentDateForm):
+    """A6 ชำระทั่วไป: สมุดบัญชี + วันที่ + เวลา"""
+    payment_time = forms.TimeField(label="เวลา", required=False, input_formats=['%H:%M', '%H:%M:%S'],
+                                   widget=forms.TimeInput(attrs={'type': 'time', 'class': ' '.join(INPUT_CLASSES),
+                                                                 'style': 'max-width:160px;'}, format='%H:%M'))
+
+
 @admin.register(RebatePayout)
 class RebatePayoutAdmin(ExportToExcelMixin, UnfoldModelAdmin):
     actions = ['pay_separately', 'deduct_from_customer', 'export_to_excel']
-    list_display = ('get_kind', 'get_contract', 'get_party', 'period_start', 'period_end', 'payout_date',
-                    'get_total', 'get_commission', 'get_outstanding', 'currency', 'get_status', 'ref_invoice',
+    list_display = ('get_kind', 'get_contract', 'get_party', 'payout_date', 'get_commission', 'get_outstanding',
+                    'get_status', 'get_method', 'period_start', 'period_end', 'get_total', 'currency', 'ref_invoice',
                     'get_doc_link')
     list_filter = (
         RebatePayoutKindFilter,
         ('status', MultipleChoicesDropdownFilter),
         ('contract__customer', AutocompleteSelectMultipleFilter),
+        ('customer', AutocompleteSelectMultipleFilter),
         ('purchase_contract__supplier', AutocompleteSelectMultipleFilter),
     )
     list_filter_submit = True
     search_fields = ('contract__contract_name', 'contract__customer__company_name', 'ref_invoice',
-                     'purchase_contract__contract_name', 'purchase_contract__supplier__company_name')
+                     'purchase_contract__contract_name', 'purchase_contract__supplier__company_name',
+                     'title', 'customer__company_name')
     list_display_links = ('get_contract',)
     ordering = ('-payout_date',)
-    list_select_related = ('contract__customer', 'purchase_contract__supplier')
+    list_select_related = ('contract__customer', 'purchase_contract__supplier', 'customer', 'category')
+    autocomplete_fields = ['customer']
+
+    def get_form(self, request, obj=None, **kwargs):
+        if obj is None or obj.is_manual:
+            kwargs['form'] = ManualPayoutForm
+        form = super().get_form(request, obj, **kwargs)
+        widget = form.base_fields.get('customer') and form.base_fields['customer'].widget
+        if widget is not None and hasattr(widget, 'can_add_related'):
+            widget.can_add_related = widget.can_change_related = False  # เลือกจากลูกค้าที่มี (ผูกบัญชี/รอบชำระ)
+        return form
+
+    def save_model(self, request, obj, form, change):
+        if obj.is_manual:  # ไม่มีช่วงยอดสะสม — ใช้วันครบกำหนด (ช่องบังคับในตาราง)
+            obj.period_start = obj.period_end = obj.payout_date
+        super().save_model(request, obj, form, change)
+        if change and obj.is_manual:
+            obj.refresh_status()
 
     def get_fields(self, request, obj=None):
+        if obj is None:
+            return ['title', 'customer', 'category', 'payout_date', 'rebate_amount', 'ref_invoice']
+        if obj.is_manual:
+            return ['title', 'customer', 'category', 'payout_date', 'rebate_amount', 'ref_invoice',
+                    'get_outstanding', 'get_status']
         head = ['purchase_contract', 'purchase_order_link'] if obj and obj.is_purchase else ['contract', 'sales_receipt_link']
         # ยอดเงินในหน้าใบก็กดดูได้ว่ามาจาก PO/IV ไหน (เหมือนหน้ารายการ) — จ่าย/หัก กรอกในตารางงวดด้านล่าง
         return head + ['period_start', 'period_end', 'payout_date', 'get_total', 'get_commission',
                        'get_outstanding', 'currency', 'get_status', 'ref_invoice']
 
     def get_readonly_fields(self, request, obj=None):
+        if obj is None:
+            return ()
+        if obj.is_manual:
+            return ('get_outstanding', 'get_status')
         return ('contract', 'purchase_contract', 'purchase_order_link', 'sales_receipt_link', 'period_start', 'period_end',
                 'get_total', 'get_commission', 'get_outstanding', 'currency', 'get_status')
 
     def get_inlines(self, request, obj):
         if obj is None:
             return []
+        if obj.is_manual:
+            return [RebatePayoutPaymentInline]
         items = PurchaseCommissionItemInline if obj.is_purchase else RebatePayoutItemInline
         return [RebatePayoutPaymentInline, items]
 
@@ -7485,27 +7568,26 @@ class RebatePayoutAdmin(ExportToExcelMixin, UnfoldModelAdmin):
         left = max(round_money((obj.rebate_amount or 0) - paid), Decimal(0))
         return f"{left:,.2f}"
 
-    def has_add_permission(self, request):
-        return False  # ใบสรุปสร้างจาก action ใน A7/A8 เท่านั้น
+    # สัญญาขาย/ซื้อ สร้างจาก action ใน A7/A8 — ปุ่มเพิ่มในหน้านี้ = รายการที่สร้างเอง (ส่งเสริมการขาย/สินค้าใหม่/อื่นๆ)
 
     def _installment_action(self, request, queryset, method):
         """สร้างงวดจ่ายให้หลายใบพร้อมกัน — ยอดต่อใบแก้ได้ (ค่าเริ่มต้น = ยอดคงค้าง, ว่าง/0 = ไม่ทำใบนั้น)
         SEPARATE = จ่ายแยก (เลือกสมุดบัญชี/วันที่) | DEDUCT = หักจากเงินลูกค้า (เลือกรอบเดือน, สัญญาขายเท่านั้น)"""
-        payouts = list(queryset.select_related('contract__customer', 'purchase_contract__supplier')
-                       .order_by('payout_date', 'id'))
+        payouts = list(queryset.select_related('contract__customer', 'purchase_contract__supplier', 'customer',
+                                               'category').order_by('payout_date', 'id'))
         rows, skipped = [], []
         for p in payouts:
             p.outstanding_value = p.outstanding
             if p.outstanding_value <= 0:
                 skipped.append((p, "จ่ายครบแล้ว"))
-            elif method == 'DEDUCT' and p.is_purchase:
-                skipped.append((p, "สัญญาซื้อ — หักจากเงินลูกค้าไม่ได้"))
+            elif method == 'DEDUCT' and p.sales_customer is None:
+                skipped.append((p, "สัญญาซื้อ/ไม่มีลูกค้า — ชำระตามกำหนดไม่ได้"))
             elif method == 'SEPARATE' and p.currency != 'THB':
                 skipped.append((p, f"สกุล {p.currency} — จ่ายในหน้าใบ (กรอก ExRate)"))
             else:
                 rows.append(p)
         posted = 'apply' in request.POST
-        form = ((DeductMonthForm if method == 'DEDUCT' else PaymentDateForm)(request.POST if posted else None))
+        form = ((DeductMonthForm if method == 'DEDUCT' else SeparatePayForm)(request.POST if posted else None))
         amount_errors = _read_amount_inputs(request, rows)
         if posted and form.is_valid() and not amount_errors:
             todo = [p for p in rows if p.receive_amount > 0]
@@ -7520,10 +7602,11 @@ class RebatePayoutAdmin(ExportToExcelMixin, UnfoldModelAdmin):
                         inst.deduct_month = data['month']
                     else:
                         inst.paid_date, inst.bank_account = data['payment_date'], data.get('bank_account')
+                        inst.paid_time = data.get('payment_time')
                     inst.save()
             total = sum((p.receive_amount for p in todo), Decimal(0))
-            where = (f"หักจากเงินลูกค้ารอบ {thai_month_label(data['month'])}" if method == 'DEDUCT'
-                     else "จ่ายแยก")
+            where = (f"ชำระตามกำหนด รอบ {thai_month_label(data['month'])}" if method == 'DEDUCT'
+                     else "ชำระทั่วไป")
             msg = f"{where} {len(todo)} ใบ รวม {total:,.2f}"
             if len(payouts) > len(todo):
                 msg += f" (ข้าม {len(payouts) - len(todo)} ใบ)"
@@ -7532,7 +7615,8 @@ class RebatePayoutAdmin(ExportToExcelMixin, UnfoldModelAdmin):
         action = 'deduct_from_customer' if method == 'DEDUCT' else 'pay_separately'
         return TemplateResponse(request, 'admin/stocks/rebatepayout/installment.html', {
             **self.admin_site.each_context(request),
-            'title': ("หัก Rebate ตามสัญญาจากเงินลูกค้า" if method == 'DEDUCT' else "จ่ายตามสัญญา (จ่ายแยก)"),
+            'title': ("ชำระตามกำหนด (รวมกับยอดรับชำระของรอบที่เลือก)" if method == 'DEDUCT'
+                      else "ชำระทั่วไป (จ่ายจากบัญชี)"),
             'is_deduct': method == 'DEDUCT', 'opts': self.model._meta, 'form': form,
             'rows': rows, 'skipped': skipped, 'amount_errors': amount_errors,
             'total_outstanding': sum((p.outstanding for p in rows), Decimal(0)),
@@ -7541,11 +7625,11 @@ class RebatePayoutAdmin(ExportToExcelMixin, UnfoldModelAdmin):
             'action_name': action, 'action_checkbox_name': helpers.ACTION_CHECKBOX_NAME,
         })
 
-    @admin.action(description="💸 จ่ายแยก (ยอดคงค้าง / แก้ยอดเป็นงวดได้)")
+    @admin.action(description="💸 ชำระทั่วไป (เลือกบัญชี วันที่ เวลา)")
     def pay_separately(self, request, queryset):
         return self._installment_action(request, queryset, 'SEPARATE')
 
-    @admin.action(description="✂️ หักจากเงินลูกค้า (เลือกรอบเดือน, แก้ยอดเป็นงวดได้) — เฉพาะสัญญาขาย")
+    @admin.action(description="📅 ชำระตามกำหนด (เลือกรอบชำระ — รวมกับยอดรับชำระของลูกค้า)")
     def deduct_from_customer(self, request, queryset):
         return self._installment_action(request, queryset, 'DEDUCT')
 
@@ -7557,28 +7641,38 @@ class RebatePayoutAdmin(ExportToExcelMixin, UnfoldModelAdmin):
             if i.method == 'DEDUCT' and i.deduct_month:
                 notes.append(f"หัก {thai_month_label(i.deduct_month)} {i.amount:,.2f}")
             elif i.paid_date:
-                notes.append(f"จ่าย {i.paid_date:%d/%m/%Y} {i.amount:,.2f}")
+                at = f" {i.paid_time:%H:%M}" if i.paid_time else ''
+                notes.append(f"จ่าย {i.paid_date:%d/%m/%Y}{at} {i.amount:,.2f}")
         if not notes:
             return obj.get_status_display()
         return format_html('{}<br><small style="color:#2563eb">{}</small>', obj.get_status_display(),
                            format_html_join(mark_safe('<br>'), '{}', ((n,) for n in notes)))
 
+    @admin.display(description="วิธีการชำระ")
+    def get_method(self, obj):
+        methods = []
+        for i in obj.installments.all():
+            label = "ตามกำหนดชำระ" if i.method == 'DEDUCT' else "ทั่วไป"
+            if label not in methods:
+                methods.append(label)
+        return ' + '.join(methods) or '-'
+
     @admin.display(description="ประเภท")
     def get_kind(self, obj):
+        if obj.is_manual:
+            return format_html('<span style="color:{};font-weight:600;">{}</span>', '#9333ea',
+                               obj.category.name if obj.category_id else "สร้างเอง")
         if obj.is_purchase:
             return format_html('<span style="color:{};font-weight:600;">{}</span>', '#16a34a', "ซื้อ")
         return format_html('<span style="color:{};font-weight:600;">{}</span>', '#2563eb', "ขาย")
 
-    @admin.display(description="สัญญา")
+    @admin.display(description="ชื่อสัญญา/รายการ")
     def get_contract(self, obj):
-        c = obj.purchase_contract or obj.contract
-        return c.contract_name if c else '-'
+        return obj.display_name
 
     @admin.display(description="ลูกค้า/ผู้จำหน่าย")
     def get_party(self, obj):
-        if obj.is_purchase:
-            return obj.purchase_contract.supplier.company_name
-        return obj.contract.customer.company_name if obj.contract_id else '-'
+        return obj.party_name
 
     def _detail_anchor(self, obj, value):
         # แค่ตัวเลข (คอมมาคั่นหลักพัน 2 ตำแหน่ง) — สกุลเงินอยู่คอลัมน์ของตัวเอง, Export Excel ได้เป็นตัวเลข
@@ -7699,7 +7793,7 @@ class RebatePayoutAdmin(ExportToExcelMixin, UnfoldModelAdmin):
             condition = ''
         return TemplateResponse(request, 'admin/stocks/rebatepayout/detail.html', {
             **self.admin_site.each_context(request),
-            'title': ("ค่าคอมฯ ตามสัญญาซื้อ" if payout.is_purchase else "Rebate ตามสัญญาขาย") + f" — {contract}",
+            'title': ("ค่าคอมฯ ตามสัญญาซื้อ" if payout.is_purchase else "Rebate ตามสัญญาขาย") + f" — {payout.display_name}",
             'opts': self.model._meta, 'payout': payout, 'docs': docs,
             'doc_label': "ใบสั่งซื้อ (PO)" if payout.is_purchase else "ใบกำกับ (IV)",
             'condition': condition,
@@ -8901,6 +8995,24 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
             for (customer_id, month), amount in sorted(deducted.items(), key=lambda kv: (kv[0][1], kv[0][0] or 0)):
                 if not amount:
                     continue
+                # รายการ A6 ที่ชำระตามกำหนดรอบนี้ — 1 บรรทัดต่อรายการ ต่อท้าย DC/Rebate (เห็นว่ามาจากสัญญาไหน)
+                contract_rows = []
+                in_month = {'factoring_payment__order__customer_id': customer_id, 'txn_date__gte': month,
+                            'txn_date__lt': add_months(month, 1, 1)}
+                for t in (BankTransaction.objects.filter(rebate_installment__isnull=False, **in_month)
+                          .select_related('bank_account', 'rebate_installment__payout').order_by('id')):
+                    used = min(round_money(-t.amount), amount)
+                    if used <= 0:
+                        continue
+                    amount -= used
+                    contract_rows.append({'doc': t.reference or 'A6',
+                                 'url': reverse('admin:stocks_rebatepayout_change',
+                                                args=[t.rebate_installment.payout_id]),
+                                 'party': t.party, 'receipts': '', 'account': t.bank_account, 'date': t.txn_date,
+                                 'note': t.description, 'amount': -used})
+                if not amount:
+                    rows.extend(contract_rows)
+                    continue
                 lump = (BankTransaction.objects.filter(
                     source_type='FACTORING', reference='หัก DC/Rebate/ลดหนี้',
                     factoring_payment__order__customer_id=customer_id, txn_date__gte=month,
@@ -8914,6 +9026,7 @@ class BankTransactionAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModelAdm
                                      + f"?account={lump.bank_account_id}") if lump else '',
                              'receipts': '', 'account': lump.bank_account if lump else '',
                              'date': lump.txn_date if lump else txn.txn_date, 'note': note, 'amount': -amount})
+                rows.extend(contract_rows)
             tax = factoring_wht_by_day().get((txn.bank_account_id, txn.txn_date))
             if tax:
                 rows.append({'doc': '', 'url': '', 'party': '', 'receipts': '', 'account': '', 'date': txn.txn_date,
