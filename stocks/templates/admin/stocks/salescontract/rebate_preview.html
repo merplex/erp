@@ -73,6 +73,13 @@
             {% endfor %}
         {% elif not g.rows %}
             <p style="color:#64748b;">ไม่มีรายการใหม่ที่ต้องจ่าย (ใบสั่งขายที่เข้าเงื่อนไขยังรับเงินไม่ครบ — ดู action "คำนวณสัญญาที่ยังไม่ถึงกำหนด" หรือสร้างใบสรุปไปแล้ว)</p>
+            {% for x in g.diagnosis %}
+            <div class="cp-wait">
+                <span class="cp-cond">{{ x.cond.get_type_display }}{% if x.cond.product %} · {{ x.cond.product }}{% elif x.cond.product_tag_link %} · กลุ่ม {{ x.cond.product_tag_link }}{% endif %} · {{ x.cond.get_method_display }} {{ x.cond.value|floatformat:"-4" }}</span>
+                <div>รายการส่งของที่ตรงเงื่อนไข {{ x.matched }} แถว · ในช่วงสัญญา ({{ g.contract.start_date|date:"d/m/Y" }} – {{ g.contract.end_date|date:"d/m/Y" }}) {{ x.in_period }} แถว · อยู่ในใบสรุป A6 แล้ว {{ x.counted }} แถว</div>
+                {% if x.states %}<div>IV ที่ยังไม่ได้สร้างใบสรุป: {% for label, n in x.states %}{{ label }} {{ n }} ใบ{% if not forloop.last %} · {% endif %}{% endfor %}</div>{% endif %}
+            </div>
+            {% endfor %}
         {% else %}
         <table class="cp-table">
             <thead><tr>

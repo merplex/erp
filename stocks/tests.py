@@ -863,6 +863,44 @@ class SalesRebatePerIvPaidTests(TestCase):
         unpaid = [l['delivery'].pk for r in sales_rebate_candidates(contract, False) for l in r['lines']]
         self.assertEqual((paid, unpaid), ([old.pk], [new.pk]))
 
+    def test_confirm_many_ivs_two_conditions_one_payout(self):
+        from decimal import Decimal
+        from django.utils import timezone
+        from .models import (Product, SalesContract, ContractCondition, SalesDeliveryLog, RebatePayout,
+                             create_sales_rebate_payouts, sales_rebate_candidates)
+        customer = Customer.objects.create(company_name='BigC', contact_person='P', address='A', phone='0')
+        so = SalesOrder.objects.create(customer=customer, order_date=datetime.date(2026, 9, 1), vat_percent=Decimal('7'))
+        a, b = Product.objects.create(name='A', sale_price=0), Product.objects.create(name='B', sale_price=0)
+        mk = lambda p, d: SalesDeliveryLog.objects.create(
+            sales_order=so, product=p, quantity_shipped=1, shipped_date=timezone.make_aware(datetime.datetime(2026, 9, d, 10)))
+        logs = [mk(a, 5), mk(b, 5), mk(a, 12), mk(a, 20)]
+        SalesReceipt.objects.filter(sales_order=so).update(grand_total=Decimal('1000'))
+        SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in logs]).update(is_revenue_confirmed=True, shipment_value=Decimal('100'))
+        contract = SalesContract.objects.create(customer=customer, contract_name='K', start_date=datetime.date(2026, 9, 1),
+                                                end_date=datetime.date(2026, 12, 31))
+        ca = ContractCondition.objects.create(contract=contract, type='PRODUCT_BASED', product=a, value=Decimal('5'))
+        cb = ContractCondition.objects.create(contract=contract, type='PRODUCT_BASED', product=b, value=Decimal('10'))
+        rows = sales_rebate_candidates(contract)
+        picks = {(r['cond'].pk, r['receipt_id']) for r in rows if r['shipped_date'].day != 20}  # ไม่ติ๊ก IV 20/09
+        self.assertEqual(create_sales_rebate_payouts(contract, picks)[0], 1)
+        payout = RebatePayout.objects.get()  # กดครั้งเดียว = A6 ใบเดียว (2 IV, 2 เงื่อนไข)
+        self.assertEqual((payout.items.count(), payout.total_sales_amount, payout.rebate_amount),
+                         (3, Decimal('300'), Decimal('20')))
+        self.assertEqual(set(payout.items.values_list('condition_id', flat=True)), {ca.pk, cb.pk})
+        left = [l['delivery'].pk for r in sales_rebate_candidates(contract) for l in r['lines']]
+        self.assertEqual(left, [logs[3].pk])  # IV ที่ไม่ติ๊กยังค้าง, ที่ติ๊กไม่นับซ้ำ
+        from django.contrib.auth.models import User
+        self.client.force_login(User.objects.create_superuser('admin', 'a@a.com', 'x'))
+        resp = self.client.get(f'/admin/stocks/rebatepayout/{payout.pk}/detail/')
+        self.assertContains(resp, '20.00')
+        self.assertContains(resp, '10.00%')
+        from .models import contract_unpaid_summary
+        self.assertEqual(contract_unpaid_summary(contract)['pending'], {'THB': Decimal('20')})  # A7: รอจ่าย 20
+        payout.delete()  # ลบใน A6 -> IV กลับมาให้เลือกใน A7 เหมือนยังไม่เคยกด
+        back = sorted(l['delivery'].pk for r in sales_rebate_candidates(contract) for l in r['lines'])
+        self.assertEqual(back, sorted(l.pk for l in logs))
+        self.assertEqual(contract_unpaid_summary(contract)['pending'], {})
+
 
 class RebatePayoutDeductTests(TestCase):
     """A6 สัญญาขาย: หักจากเงินลูกค้า (แทนจ่ายแยก) — 1 รายการ Sale Contract ต่อใบ ไม่รวมกับก้อน DC/Rebate ของ A5"""

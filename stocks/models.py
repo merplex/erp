@@ -2824,6 +2824,9 @@ class RebatePayoutItem(models.Model):
         related_name='payout_items', verbose_name="รายการส่งของ"
     )
     shipped_date = models.DateTimeField(verbose_name="วันที่ส่งของ")
+    # เงื่อนไขที่ใช้คิดแถวนี้ — 1 ใบสรุป (1 ครั้งที่กดยืนยัน) อาจมีหลายเงื่อนไข; ว่าง = ใบเก่า ใช้เงื่อนไขของใบ
+    condition = models.ForeignKey('ContractCondition', on_delete=models.SET_NULL, null=True, blank=True,
+                                  related_name='payout_items', editable=False)
     # ยอดตามเงื่อนไขสัญญา (A7) ตอนคำนวณ — ไม่เปลี่ยนตามรายการส่งของที่แก้ทีหลัง
     base_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0, verbose_name="ยอดขาย (ก่อน VAT)")
     commission_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0, verbose_name="Rebate")
@@ -3034,7 +3037,8 @@ def _condition_deliveries(contract, condition):
     (ยังไม่กรองช่วงสัญญา/สถานะรับเงิน) — ใบเก่าก่อนแยกตามเงื่อนไข (ไม่มีเงื่อนไขผูก) นับว่าใช้ไปแล้วกับทุกเงื่อนไข"""
     from django.db.models import Q
     counted = RebatePayoutItem.objects.filter(
-        Q(payout__sales_condition=condition) | Q(payout__sales_condition__isnull=True)).values('delivery_id')
+        Q(condition=condition) | Q(condition__isnull=True, payout__sales_condition=condition)
+        | Q(condition__isnull=True, payout__sales_condition__isnull=True)).values('delivery_id')
     qs = SalesDeliveryLog.objects.filter(sales_order__customer=contract.customer).exclude(pk__in=counted)
     if condition.type == 'PRODUCT_BASED':
         if condition.product_id:
@@ -3066,6 +3070,39 @@ def _uncounted_rebate_deliveries(contract, condition, fully_paid=True):
             return state[0] in ('PAID', 'SETTLED')
         return d.sales_order.payment_status in FULLY_PAID
     return [d for d in deliveries if is_paid(d) == fully_paid]
+
+
+STATE_LABELS = {'PAID': "รับเงินแล้ว", 'SETTLED': "ปิดยอดแล้ว", 'FACTORED': "ขายแฟคตอริ่ง ส่วนที่เหลือยังไม่เข้า",
+                'NOT_DUE': "ยังไม่ถึงกำหนด", 'DUE_TODAY': "ครบกำหนดวันนี้", 'OVERDUE': "เกินกำหนด ยังไม่รับเงิน",
+                None: "หา IV ไม่เจอ"}
+
+
+def sales_rebate_diagnosis(contract):
+    """A7 ไม่มีรายการให้จ่าย -> ทำไม: ต่อเงื่อนไข นับรายการส่งของที่ตรงสินค้า (ทั้งหมด / ในช่วงสัญญา / อยู่ในใบสรุปแล้ว)
+    + สถานะรับเงินของ IV ในช่วงสัญญาที่ยังไม่นับ -> [{'cond', 'matched', 'in_period', 'counted', 'states': [(ชื่อ, จำนวน IV)]}]"""
+    result = []
+    for cond in contract.conditions.select_related('product', 'product_tag_link'):
+        base = SalesDeliveryLog.objects.filter(sales_order__customer=contract.customer)
+        if cond.type == 'PRODUCT_BASED':
+            if cond.product_id:
+                base = base.filter(product=cond.product)
+            elif cond.product_tag_link_id:
+                base = base.filter(product__tags=cond.product_tag_link)
+            else:
+                base = base.none()
+        in_period = base.filter(shipped_date__date__gte=contract.start_date, shipped_date__date__lte=contract.end_date)
+        fresh = list(_condition_deliveries(contract, cond).filter(
+            shipped_date__date__gte=contract.start_date, shipped_date__date__lte=contract.end_date))
+        receipt_of = _delivery_receipts(fresh) if fresh else {}
+        states = receipt_payment_states({d.sales_order_id for d in fresh}) if fresh else {}
+        count = {}
+        for rid in set(receipt_of.values()):
+            label = STATE_LABELS.get((states.get(rid) or (None,))[0], "อื่นๆ")
+            count[label] = count.get(label, 0) + 1
+        in_period_count = in_period.count()
+        result.append({'cond': cond, 'matched': base.count(), 'in_period': in_period_count,
+                       'counted': in_period_count - len(fresh), 'states': sorted(count.items())})
+    return result
 
 
 def sales_rebate_notes(contract):
@@ -3141,63 +3178,44 @@ def sales_rebate_candidates(contract, fully_paid=True):
 
 
 def create_sales_rebate_payouts(contract, picks=None):
-    """A7 -> ใบสรุป Rebate ใน A6 แยกตามเงื่อนไข/รอบ -> (สร้างใหม่, เพิ่มเข้าใบเดิม, ข้าม)
-    นับรายการส่งของของใบสั่งขายที่รับเงินครบแล้ว ที่ยังไม่อยู่ในใบของเงื่อนไขเดียวกัน (เหมือนฝั่งซื้อ)
-    — ใบเก่าก่อนแยกตามเงื่อนไข (ไม่มีเงื่อนไขผูก) นับว่าใช้ไปแล้วกับทุกเงื่อนไข
-    รอบที่มีใบ "รอจ่าย" อยู่ = เพิ่มเข้าใบเดิม
+    """A7 -> ใบสรุป Rebate ใน A6 ใบเดียวต่อการกดยืนยัน -> (สร้างใหม่, เพิ่มเข้าใบเดิม, ข้าม)
+    นับรายการส่งของของ IV ที่รับเงินครบแล้ว ที่ยังไม่อยู่ในใบสรุปของเงื่อนไขเดียวกัน (แต่ละแถวจำเงื่อนไขของตัวเอง)
+    ช่วงยอด = วันส่งของแรก ถึงวันรับเงินครบล่าสุด, กำหนดจ่ายตามรอบจ่ายของสัญญา
     picks: {(เงื่อนไข id, IV id)} ที่ติ๊กเลือกจ่าย (IV id 0 = รายการที่หา IV ไม่เจอ) — None = ทุกรายการ"""
     from django.db import transaction
     from django.db.models import Max
-    created = added = skipped = 0
+    # 1 ครั้งที่กดยืนยัน = ใบสรุปใน A6 ใบเดียว (ทุก IV / ทุกเงื่อนไขที่ติ๊ก) — หน้า "ใบสรุป" แยกให้เห็นราย IV ยอด อัตรา
+    picked = []
     for condition in contract.conditions.all():
         deliveries = _uncounted_rebate_deliveries(contract, condition)
         if picks is not None and deliveries:
             receipt_of = _delivery_receipts(deliveries)
             deliveries = [d for d in deliveries if (condition.pk, receipt_of.get(d.pk) or 0) in picks]
-        if not deliveries:
-            continue
-        so_ids = {d.sales_order_id for d in deliveries}
-        paid_on = dict(SalesOrder.objects.filter(pk__in=so_ids).annotate(d=Max('payments__payment_date'))
-                       .values_list('pk', 'd'))
-        receipt_of = _delivery_receipts(deliveries) if condition.period == 'PER_DELIVERY' else {}
-        groups = {}
-        for d in deliveries:
-            day = paid_on.get(d.sales_order_id) or _delivery_local_date(d.shipped_date)
-            if condition.period == 'PER_DELIVERY':
-                key = ('D', receipt_of.get(d.pk), day)
-            else:
-                key = _contract_period(condition.period, day)
-            groups.setdefault(key, []).append(d)
-        for (kind, a, b), items in groups.items():
-            receipt_id = a if kind == 'D' else None
-            if kind == 'D':  # ต่อใบส่งของ: ตั้งแต่วันที่ส่งของ ถึงวันที่รับเงินครบ
-                period_start = min(_delivery_local_date(d.shipped_date) for d in items)
-                period_end = max(b, period_start)
-            else:
-                period_start, period_end = a, b
-            with transaction.atomic():
-                if kind == 'D':
-                    # ใบเดิมของ IV นี้ที่ยังรอจ่าย (เช่นลดหนี้ตามมาทีหลัง) = เพิ่มเข้าใบเดิม — จ่ายแล้วเปิดใบใหม่
-                    payout = (RebatePayout.objects.filter(sales_condition=condition, sales_receipt_id=receipt_id,
-                                                          status='PENDING').first() if receipt_id else None)
-                else:
-                    payout = _pending_payout({'sales_condition': condition}, period_start, period_end)
-                if payout == 'PAID':
-                    skipped += 1
-                    continue
-                if payout is None:
-                    payout = RebatePayout.objects.create(
-                        contract=contract, sales_condition=condition, sales_receipt_id=receipt_id,
-                        period_start=period_start, period_end=period_end,
-                        payout_date=_contract_payout_date(contract, period_end),
-                        total_sales_amount=0, rebate_amount=0)
-                    created += 1
-                else:
-                    added += 1
-                for d in items:  # ยอดใบ = ผลรวมของรายการ (recalculate_totals)
-                    RebatePayoutItem.objects.create(payout=payout, delivery=d, shipped_date=d.shipped_date,
-                                                    base_amount=d.shipment_value or 0,
-                                                    commission_amount=condition.delivery_rebate(d))
+        picked += [(condition, d) for d in deliveries]
+    if not picked:
+        return 0, 0, 0
+    so_ids = {d.sales_order_id for _c, d in picked}
+    paid_on = dict(SalesOrder.objects.filter(pk__in=so_ids).annotate(d=Max('payments__payment_date'))
+                   .values_list('pk', 'd'))
+    shipped = [_delivery_local_date(d.shipped_date) for _c, d in picked]
+    period_start = min(shipped)
+    period_end = max([period_start] + [_as_date(paid_on[d.sales_order_id]) for _c, d in picked
+                                       if paid_on.get(d.sales_order_id)])
+    conditions = {c.pk: c for c, _d in picked}
+    receipts = set(_delivery_receipts([d for _c, d in picked]).values())
+    with transaction.atomic():
+        payout = RebatePayout.objects.create(
+            contract=contract, sales_condition=next(iter(conditions.values())) if len(conditions) == 1 else None,
+            sales_receipt_id=next(iter(receipts)) if len(receipts) == 1 else None,
+            period_start=period_start, period_end=period_end,
+            payout_date=_contract_payout_date(contract, period_end),
+            total_sales_amount=0, rebate_amount=0)
+        RebatePayoutItem.objects.bulk_create([
+            RebatePayoutItem(payout=payout, delivery=d, condition=c, shipped_date=d.shipped_date,
+                             base_amount=d.shipment_value or 0, commission_amount=c.delivery_rebate(d))
+            for c, d in picked])
+        payout.recalculate_totals()  # bulk_create ไม่ยิง signal
+    created, added, skipped = 1, 0, 0
     return created, added, skipped
 
 

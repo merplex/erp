@@ -7199,6 +7199,8 @@ class SalesContractAdmin(ContractUnpaidColumnsMixin, ExportToExcelMixin, UnfoldM
                              notes=sales_rebate_notes(contract))
             else:
                 group['rows'] = decorate(contract, sales_rebate_candidates(contract))
+                if not group['rows']:
+                    group['diagnosis'] = sales_rebate_diagnosis(contract)
             groups.append(group)
         return TemplateResponse(request, 'admin/stocks/salescontract/rebate_preview.html', {
             **self.admin_site.each_context(request),
@@ -7787,12 +7789,15 @@ class RebatePayoutAdmin(ExportToExcelMixin, UnfoldModelAdmin):
         if cond:
             condition = (f"{cond.get_type_display()} · {cond.get_period_display()} · {cond.get_method_display()} "
                          f"{cost_str(cond.value)} · สกุล{cond.get_currency_display()}")
-        elif payout.sales_condition:
-            cond = payout.sales_condition
-            condition = (f"{cond.get_type_display()} · {cond.get_period_display()} · {cond.get_method_display()} "
-                         f"{cost_str(cond.value)}")
         else:
-            condition = ''
+            # ฝั่งขาย: ใบเดียวอาจมีหลายเงื่อนไข (แต่ละแถวจำเงื่อนไขของตัวเอง) — แสดงทุกเงื่อนไขที่ใช้
+            conds = list(ContractCondition.objects.filter(
+                pk__in=payout.items.exclude(condition=None).values('condition_id')).select_related('product', 'product_tag_link'))
+            if not conds and payout.sales_condition:
+                conds = [payout.sales_condition]
+            condition = ' | '.join(
+                f"{c.get_type_display()}{' ' + str(c.product or c.product_tag_link) if (c.product_id or c.product_tag_link_id) else ''}"
+                f" · {c.get_method_display()} {cost_str(c.value)}" for c in conds)
         return TemplateResponse(request, 'admin/stocks/rebatepayout/detail.html', {
             **self.admin_site.each_context(request),
             'title': ("ค่าคอมฯ ตามสัญญาซื้อ" if payout.is_purchase else "Rebate ตามสัญญาขาย") + f" — {payout.display_name}",
