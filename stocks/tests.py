@@ -780,6 +780,27 @@ class ShipmentAccountingReceivePaymentTests(TestCase):
         ma.save_model(mock.Mock(), obj, form, True)
         self.assertFalse(SalesPayment.objects.filter(deduction_kind='').exists())
 
+    def test_bigc_undo_dc_deduct_nov(self):
+        import importlib
+        from unittest import mock
+        from django.apps import apps as django_apps
+        from .models import (BankAccount, BankTransaction, DeductionAdjustment, SalesDeliveryLog, SalesPayment)
+        BankAccount.objects.filter(pk=self.bank.pk).update(is_default=True)
+        SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in self.logs]).update(dc_amount=self.D('10'))
+        self.client.post(self.url, {'action': 'confirm_dc_only', 'apply': '1', 'month': '2026-11-01',
+                                    'adjustment': '-3', '_selected_action': [l.pk for l in self.logs]})
+        self.assertEqual(SalesPayment.objects.filter(deduction_kind='DC').count(), 2)
+        self.assertEqual(BankTransaction.objects.count(), 3)  # 2 แถวหัก + ยอดปรับ
+        mig = importlib.import_module('stocks.migrations.0132_bigc_undo_dc_deduct_202611')
+        with mock.patch.object(importlib.import_module('stocks.migrations.0128_bigc_rebate_confirm_to_20261031'),
+                               'IVS', [(self.receipt.receipt_number, 2, '0')]):
+            mig.undo(django_apps, None)
+        self.assertFalse(SalesPayment.objects.filter(deduction_kind='DC').exists())
+        self.assertFalse(DeductionAdjustment.objects.exists())
+        self.assertFalse(BankTransaction.objects.exists())
+        self.assertTrue(all(SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in self.logs])
+                            .values_list('is_dc_confirmed', flat=True)))
+
     def test_confirm_page_lists_iv_once(self):
         resp = self.client.post(self.url, {'action': 'receive_payment',
                                            '_selected_action': [l.pk for l in self.logs]})
