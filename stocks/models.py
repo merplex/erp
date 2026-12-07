@@ -5290,20 +5290,54 @@ def apply_dc_rebate_deductions_bulk(logs, kinds, month):
     from django.db import transaction
     flags = {'DC': 'is_dc_confirmed', 'REBATE': 'is_rebate_confirmed'}
     logs = list(logs)
+    month = month.replace(day=1)
     with transaction.atomic():
         months = set()
-        old = dict(((p.deduction_log_id, p.deduction_kind), p.deduct_month) for p in SalesPayment.objects.filter(
-            deduction_log__in=logs, deduction_kind__in=kinds).only('deduction_log_id', 'deduction_kind', 'deduct_month'))
+        existing = {}
+        for p in SalesPayment.objects.filter(deduction_log__in=logs, deduction_kind__in=kinds).order_by('-id'):
+            existing[(p.deduction_log_id, p.deduction_kind)] = p  # แถวแรก (id น้อยสุด) ชนะ เหมือนทีละแถว
         _factoring_bulk.active, _factoring_bulk.rebuild = True, False
         try:
+            # ทีละแถวผ่าน save() = ~15 query ต่อแถว (สถานะ SO + สมุดบัญชี) — 1,400 แถวเกิน timeout 60 วิ
+            # -> สร้าง/แก้แถวหักเป็นชุด, สมุดบัญชีเป็นชุด, สถานะ SO ครั้งเดียวต่อใบ
+            default_bank = default_bank_account_id()
+            to_create, to_update, touched_orders = [], [], set()
             for log in logs:
-                customer_id = log.sales_order.customer_id
+                customer = log.sales_order.customer
                 for kind in kinds:
-                    payment = apply_dc_rebate_deduction(log, kind, month)
-                    if payment is not None:
-                        months.add((customer_id, payment.deduct_month))
-                    if old.get((log.pk, kind)):
-                        months.add((customer_id, old[(log.pk, kind)]))
+                    old = existing.get((log.pk, kind))
+                    if old is not None and old.deduct_month:
+                        months.add((customer.pk if customer else None, old.deduct_month))
+                    amount = log.dc_amount if kind == 'DC' else log.rebate_amount
+                    if not amount or amount <= 0:
+                        continue
+                    label = 'DC' if kind == 'DC' else 'Rebate'
+                    payment = old or SalesPayment(deduction_log=log, deduction_kind=kind, bank_account_id=default_bank)
+                    payment.order_id = log.sales_order_id
+                    payment.amount = -round_money(amount)
+                    payment.payment_date = deduction_date_in_month(customer, month)
+                    payment.deduct_month = month
+                    payment.remark = f"หักค่า {label} สินค้า {log.product.name} [REF-ID:{log.id}] รอบ {month:%m/%Y}"[:200]
+                    (to_update if old is not None else to_create).append(payment)
+                    touched_orders.add(log.sales_order_id)
+                    months.add((customer.pk if customer else None, month))
+            SalesPayment.objects.bulk_update(to_update, ['order', 'amount', 'payment_date', 'deduct_month', 'remark'],
+                                             batch_size=500)
+            created = SalesPayment.objects.bulk_create(to_create, batch_size=500)
+            payments = to_update + list(created)
+            if any(p.pk is None for p in payments):  # ฐานข้อมูลที่ไม่คืน id -> อ่านกลับ
+                payments = list(SalesPayment.objects.filter(deduction_log__in=logs, deduction_kind__in=kinds))
+            # สมุดบัญชี: แถวละรายการเหมือน sync_sales_payment_ledger (เดือนที่จ่ายผ่านแฟคตอริ่ง resync จะรวม/ลบให้)
+            BankTransaction.objects.filter(sales_payment__in=[p.pk for p in payments]).delete()
+            orders = {o.pk: o for o in SalesOrder.objects.filter(pk__in=touched_orders).select_related('customer')}
+            BankTransaction.objects.bulk_create([BankTransaction(
+                sales_payment_id=p.pk, bank_account_id=p.bank_account_id, txn_date=_as_date(p.payment_date),
+                amount=round_money(p.amount), source_type='DC_REBATE',
+                reference=orders[p.order_id].so_number or '',
+                party=orders[p.order_id].customer.company_name if orders[p.order_id].customer_id else '',
+                description=(p.remark or '')[:255]) for p in payments], batch_size=500)
+            for order in orders.values():
+                order.update_payment_status()
             SalesDeliveryLog.objects.filter(pk__in=[log.pk for log in logs]).update(**{flags[k]: True for k in kinds})
             for customer_id, m in sorted(months - {(None, None)}, key=lambda x: (x[0] or 0, x[1] or datetime.date.min)):
                 resync_factoring_month(customer_id, m)

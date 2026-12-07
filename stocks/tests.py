@@ -693,6 +693,30 @@ class ShipmentAccountingReceivePaymentTests(TestCase):
         self.assertEqual(rows.all().count(), 2)
         self.assertEqual({r.deduct_month for r in rows.all()}, {this_month})
 
+    def test_bulk_confirm_ledger_and_status_match_single_save(self):
+        # ยืนยันเป็นชุด (bulk_create/bulk_update) ต้องได้แถวหัก + สมุดบัญชี + สถานะ SO เหมือนบันทึกทีละแถว
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from .models import BankAccount, BankTransaction, SalesDeliveryLog, SalesPayment
+        BankAccount.objects.filter(pk=self.bank.pk).update(is_default=True)
+        SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in self.logs]).update(dc_amount=self.D('10.555'))
+        data = {'action': 'confirm_dc_only', 'apply': '1', 'month': '2026-11-01',
+                '_selected_action': [l.pk for l in self.logs]}
+        with CaptureQueriesContext(connection) as q:
+            self.assertEqual(self.client.post(self.url, data).status_code, 302)
+        self.assertLess(len(q.captured_queries), 80)
+        rows = SalesPayment.objects.filter(deduction_kind='DC').order_by('id')
+        self.assertEqual([(r.amount, r.deduct_month, r.bank_account_id) for r in rows],
+                         [(self.D('-10.56'), datetime.date(2026, 11, 1), self.bank.pk)] * 2)
+        txns = BankTransaction.objects.filter(sales_payment__in=rows)
+        self.assertEqual(sorted((t.amount, t.source_type, t.reference) for t in txns),
+                         [(self.D('-10.56'), 'DC_REBATE', self.so.so_number)] * 2)
+        # ย้ายเดือน: แถวเดิม (ไม่สร้างซ้ำ) สมุดบัญชีตามไป
+        self.client.post(self.url, {**data, 'month': '2026-12-01'})
+        self.assertEqual(rows.all().count(), 2)
+        self.assertEqual({t.txn_date.month for t in BankTransaction.objects.filter(sales_payment__in=rows)}, {12})
+        self.assertEqual(BankTransaction.objects.filter(source_type='DC_REBATE').count(), 2)
+
     def test_confirm_dc_with_adjustment(self):
         from .models import BankTransaction, DeductionAdjustment, SalesDeliveryLog
         SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in self.logs]).update(dc_amount=self.D('10'))
