@@ -334,3 +334,14 @@ li.font-semibold.text-primary-600 a {
     min-width: 0 !important;
     white-space: nowrap;
 }
+
+/* ติ๊กรายการแล้วกล่อง action (fixed ล่างจอ สูง 64px) ทับแถบเลขหน้า -> ยกแถบเลขหน้าขึ้นไปอยู่เหนือกล่อง
+   (templates/unfold/helpers/pagination.html ใส่ id ให้) จอเล็กแถบเลขหน้าไม่ sticky -> เว้นที่ด้านล่างให้เลื่อนพ้นกล่อง */
+body:has(#changelist-form input.action-select:checked) #changelist-pagination {
+    bottom: 64px;
+}
+@media (max-width: 1023px) {
+    body:has(#changelist-form input.action-select:checked) #changelist-pagination {
+        margin-bottom: 140px;
+    }
+}
