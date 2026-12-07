@@ -754,6 +754,32 @@ class ShipmentAccountingReceivePaymentTests(TestCase):
         self.assertContains(resp, 'ลูกค้าเดียวกันทั้งหมด')
         self.assertFalse(DeductionAdjustment.objects.exists())
 
+    def test_bigc_paid_migration_marks_status_only(self):
+        import importlib
+        from unittest import mock
+        from django.apps import apps as django_apps
+        from .models import SalesDeliveryLog, SalesPayment, receipt_payment_states
+        mig = importlib.import_module('stocks.migrations.0131_bigc_paid_before_202610')
+        fake = [(self.receipt.receipt_number, 2, '0')]
+        with mock.patch.object(importlib.import_module('stocks.migrations.0128_bigc_rebate_confirm_to_20261031'),
+                               'IVS', fake):
+            mig.mark_paid(django_apps, None)
+        self.assertTrue(all(SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in self.logs])
+                            .values_list('is_revenue_confirmed', flat=True)))
+        self.assertEqual(receipt_payment_states([self.so.pk])[self.receipt.pk][0], 'PAID')
+        self.assertFalse(SalesPayment.objects.exists())  # ไม่สร้างรายการรับเงิน
+        # แก้แถวในหน้า A5 (เช่นติ๊ก DC) -> ไม่สร้างยอดรับเงินเต็มจำนวนขึ้นมาเอง
+        log = self.logs[0]
+        from .admin import ShipmentAccountingAdmin
+        from .models import ShipmentAccounting
+        from django.contrib import admin as dj_admin
+        ma = ShipmentAccountingAdmin(ShipmentAccounting, dj_admin.site)
+        form = mock.Mock(changed_data=['is_dc_confirmed'])
+        obj = ShipmentAccounting.objects.get(pk=log.pk)
+        obj.is_dc_confirmed = True
+        ma.save_model(mock.Mock(), obj, form, True)
+        self.assertFalse(SalesPayment.objects.filter(deduction_kind='').exists())
+
     def test_confirm_page_lists_iv_once(self):
         resp = self.client.post(self.url, {'action': 'receive_payment',
                                            '_selected_action': [l.pk for l in self.logs]})

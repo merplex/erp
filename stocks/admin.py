@@ -6830,8 +6830,11 @@ class ShipmentAccountingAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModel
     # ในหน้าแก้ไข สร้าง/ลบเฉพาะตอนติ๊กเปลี่ยนจริง — รายการเก่าที่ติ๊กไว้โดยไม่มีรายการหัก (ล้างข้อมูลก่อน 26/7/69) ไม่ถูกสร้างย้อนหลัง
     def save_model(self, request, obj, form, change):
         super().save_model(request, obj, form, change)
-        self._confirm_revenue(obj)
         changed = form.changed_data if form is not None else []
+        # ยอดรับเงินสร้างเฉพาะตอนติ๊ก Paid จริง — แถวที่ติ๊กไว้โดยไม่มีรายการรับเงิน (เช่น Big C ก่อน ต.ค. 69
+        # ขายแฟคตอริ่งแล้ว, รายการเก่าก่อน 26/7/69) แก้ DC/Rebate ในหน้าแก้ไขแล้วไม่สร้างยอดรับเต็มจำนวนขึ้นมาเอง
+        if form is None or 'is_revenue_confirmed' in changed:
+            self._confirm_revenue(obj)
         for kind, flag in (('DC', 'is_dc_confirmed'), ('REBATE', 'is_rebate_confirmed')):
             if flag not in changed:
                 continue
