@@ -8482,13 +8482,33 @@ class BankAccountAdmin(UnfoldModelAdmin):
         customer = Customer.objects.filter(pk=customer_id).first()
         if customer is None:
             raise Http404("ไม่พบลูกค้า")
+        label = self.DEDUCT_KIND_LABELS[kind]
+        can_edit = self.has_change_permission(request)
+        adj_form = forms.Form(request.POST or None)
+        adj_form.fields['adjustment'] = forms.DecimalField(
+            label=f"ปรับยอด {label}", required=False, max_digits=18, decimal_places=4,
+            help_text="+ หักเพิ่ม / - หักน้อยลง · ว่างหรือ 0 = ไม่ปรับ")
+        if request.method == 'POST':
+            if not can_edit:
+                raise PermissionDenied
+            if adj_form.is_valid():
+                amount = adj_form.cleaned_data['adjustment'] or Decimal(0)
+                set_deduction_adjustment(customer_id, month, kind, amount)
+                self.message_user(request, f"บันทึกปรับยอด {label} {amount:+,.2f} แล้ว" if amount
+                                  else f"ล้างยอดปรับ {label} แล้ว")
+                return HttpResponseRedirect(request.get_full_path())
+        adjustment = DeductionAdjustment.objects.filter(customer_id=customer_id, month=month, kind=kind).first()
+        if request.method != 'POST':
+            adj_form.initial['adjustment'] = format(adjustment.amount.normalize(), 'f') if adjustment else None
         detail = factoring_deduction_detail(customer_id, month, kind)
+        adj_amount = adjustment.amount if adjustment else Decimal(0)
         from django.conf import settings
         form = (account.factoring_doc_form or 'AIRA').lower()
-        label = self.DEDUCT_KIND_LABELS[kind]
         return TemplateResponse(
             request, [f'admin/factoring_deduct_{form}.html', 'admin/factoring_deduct_aira.html'], {
                 'account': account, 'customer': customer, 'month': month, 'kind_label': label, 'detail': detail,
+                'adj_form': adj_form, 'adj_amount': adj_amount, 'net': detail['total'] + adj_amount,
+                'can_edit': can_edit,
                 'day': day, 'company_name': settings.COMPANY_NAME, 'company_address': settings.COMPANY_ADDRESS,
                 'back_url': reverse('admin:stocks_bankaccount_factoring_settle', args=[account.pk, day.isoformat()])
                             if day else reverse('admin:stocks_bankaccount_factoring_docs', args=[account.pk]),

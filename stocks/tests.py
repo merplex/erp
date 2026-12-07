@@ -589,6 +589,22 @@ class BankTxnChargeTests(TestCase):
         self.assertEqual(self.client.get(link.replace('REBATE/', 'XX/')).status_code, 404)
         self.assertEqual(self.client.get(link.replace(month.isoformat(), 'bad')).status_code, 404)
         self.assertEqual(self.client.get(link.replace('?day=', '?day=x')).status_code, 404)
+        # กล่องปรับยอดท้ายหน้า: บันทึกแล้วเด้งกลับหน้าเดิม ยอดสุทธิ + ใบแจ้งชำระหนี้อัปเดต
+        resp = self.client.post(link, {'adjustment': '-20'})
+        self.assertRedirects(resp, link, fetch_redirect_response=False)
+        drill = self.client.get(link)
+        self.assertEqual(drill.context['net'], self.D('30'))
+        self.assertContains(drill, 'value="-20"')
+        self.assertContains(self.client.get(f'/admin/stocks/bankaccount/{fx.pk}/factoring-settle/'
+                                            f'{rem.payment_date.isoformat()}/'), 'ปรับยอด Rebate -20.00')
+        rem.refresh_from_db()
+        self.assertEqual(rem.factoring_net, rem.amount - self.D('30'))
+        for bad in ('abc', '1.23456', '1e999', '9' * 30):  # ค่าผิด -> แสดง error ไม่ 500 ไม่บันทึก
+            resp = self.client.post(link, {'adjustment': bad})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.context['net'], self.D('30'))
+        self.assertEqual(self.client.post(link, {'adjustment': ''}).status_code, 302)  # ว่าง = ล้างยอดปรับ
+        self.assertEqual(self.client.get(link).context['net'], self.D('50'))
         # ปรับยอด -20 (ลูกค้าหักจริงน้อยกว่า) -> ยอดหักรวม 30, คำอธิบายต่อท้าย "ปรับยอด Rebate -20.00"
         from .models import set_deduction_adjustment
         month = rem.factoring_customer_paid_date.replace(day=1)
