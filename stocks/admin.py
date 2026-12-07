@@ -6842,17 +6842,13 @@ class ShipmentAccountingAdmin(ColumnTotalsMixin, ExportToExcelMixin, UnfoldModel
             form = DeductMonthForm(request.POST)
             if form.is_valid():
                 month = form.cleaned_data['month']
-                flags = {'DC': 'is_dc_confirmed', 'REBATE': 'is_rebate_confirmed'}
-                count = 0
-                for log in queryset.select_related('sales_order__customer', 'product'):
+                logs = list(queryset.select_related('sales_order__customer', 'product'))
+                for log in logs:
                     if revenue and not log.is_revenue_confirmed:
                         log.is_revenue_confirmed = True
                         self.save_model(request, log, None, True)
-                    for kind in kinds:
-                        apply_dc_rebate_deduction(log, kind, month)
-                    # ติ๊กสถานะด้วย update — ไม่ต้อง save() ทั้งแถว (คำนวณสต็อก/IV ใหม่โดยไม่จำเป็น)
-                    type(log).objects.filter(pk=log.pk).update(**{flags[k]: True for k in kinds})
-                    count += 1
+                # คำนวณแฟคตอริ่งครั้งเดียวตอนจบ (ทีละแถว = หลายร้อยแถวช้าจน timeout)
+                count = apply_dc_rebate_deductions_bulk(logs, kinds, month)
                 names = ' + '.join('DC' if k == 'DC' else 'Rebate' for k in kinds)
                 self.message_user(request, f"ยืนยัน {names} {count} รายการ หักรอบ {thai_month_label(month)} แล้ว",
                                   messages.SUCCESS)

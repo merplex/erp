@@ -631,6 +631,32 @@ class ShipmentAccountingReceivePaymentTests(TestCase):
         for q in ('-', '- -', '-zzz-not-found'):
             self.assertEqual(self.client.get(self.url, {'q': q}).status_code, 200)
 
+    def test_confirm_rebate_bulk_resyncs_once_and_moves_month(self):
+        from unittest import mock
+        from .models import SalesDeliveryLog, SalesPayment
+        SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in self.logs]).update(rebate_amount=self.D('10'))
+        this_month = datetime.date.today().replace(day=1)
+        last_month = (this_month - datetime.timedelta(days=1)).replace(day=1)
+
+        def post(month):
+            return self.client.post(self.url, {'action': 'confirm_rebate_only', 'apply': '1',
+                                               'month': month.isoformat(),
+                                               '_selected_action': [l.pk for l in self.logs]})
+        with mock.patch('stocks.models.resync_factoring_month') as resync:
+            self.assertEqual(post(last_month).status_code, 302)
+        resync.assert_called_once()  # 2 แถว แต่คำนวณเดือนนั้นครั้งเดียว
+        rows = SalesPayment.objects.filter(deduction_kind='REBATE', deduction_log__in=self.logs)
+        self.assertEqual(rows.count(), 2)
+        self.assertEqual({r.deduct_month for r in rows}, {last_month})
+        self.assertTrue(all(SalesDeliveryLog.objects.filter(pk__in=[l.pk for l in self.logs])
+                            .values_list('is_rebate_confirmed', flat=True)))
+        # เลือกเดือนใหม่ = ย้ายแถวเดิม (ไม่สร้างซ้ำ) และคำนวณทั้งเดือนเดิม + เดือนใหม่
+        with mock.patch('stocks.models.resync_factoring_month') as resync:
+            self.assertEqual(post(this_month).status_code, 302)
+        self.assertEqual({c.args[1] for c in resync.call_args_list}, {last_month, this_month})
+        self.assertEqual(rows.all().count(), 2)
+        self.assertEqual({r.deduct_month for r in rows.all()}, {this_month})
+
     def test_confirm_page_lists_iv_once(self):
         resp = self.client.post(self.url, {'action': 'receive_payment',
                                            '_selected_action': [l.pk for l in self.logs]})

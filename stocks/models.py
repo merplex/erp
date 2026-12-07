@@ -5229,6 +5229,37 @@ def apply_dc_rebate_deduction(log, kind, month):
     return payment
 
 
+def apply_dc_rebate_deductions_bulk(logs, kinds, month):
+    """ยืนยัน DC/Rebate หลายรายการพร้อมกัน (action A5): ทีละแถวผ่าน signal = คำนวณแฟคตอริ่งทั้งเดือนใหม่ทุกแถว
+    (หลายร้อยแถว -> timeout) — ปิดการคำนวณรายแถว แล้วคำนวณครั้งเดียวต่อ (ลูกค้า, เดือน) ทั้งเดือนเดิมและเดือนใหม่
+    ติ๊กสถานะด้วย update (ไม่ save() แถวส่งของ = ไม่คำนวณสต็อก/IV ใหม่) — คืนจำนวนรายการ"""
+    from django.db import transaction
+    flags = {'DC': 'is_dc_confirmed', 'REBATE': 'is_rebate_confirmed'}
+    logs = list(logs)
+    with transaction.atomic():
+        months = set()
+        old = dict(((p.deduction_log_id, p.deduction_kind), p.deduct_month) for p in SalesPayment.objects.filter(
+            deduction_log__in=logs, deduction_kind__in=kinds).only('deduction_log_id', 'deduction_kind', 'deduct_month'))
+        _factoring_bulk.active, _factoring_bulk.rebuild = True, False
+        try:
+            for log in logs:
+                customer_id = log.sales_order.customer_id
+                for kind in kinds:
+                    payment = apply_dc_rebate_deduction(log, kind, month)
+                    if payment is not None:
+                        months.add((customer_id, payment.deduct_month))
+                    if old.get((log.pk, kind)):
+                        months.add((customer_id, old[(log.pk, kind)]))
+            SalesDeliveryLog.objects.filter(pk__in=[log.pk for log in logs]).update(**{flags[k]: True for k in kinds})
+            for customer_id, m in sorted(months - {(None, None)}, key=lambda x: (x[0] or 0, x[1] or datetime.date.min)):
+                resync_factoring_month(customer_id, m)
+        finally:
+            _factoring_bulk.active = False
+        if _factoring_bulk.rebuild:
+            _rebuild_factoring_transfers()
+    return len(logs)
+
+
 # ==========================================
 # O3. แผนกผลิต / O4. เครื่องจักร (กำลังการผลิตของเครื่องต่อสินค้า)
 # ==========================================
